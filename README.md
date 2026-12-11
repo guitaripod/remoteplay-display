@@ -175,6 +175,16 @@ It tracks `SteamLaunch AppId=<id>` on the reaper's command line, which is the on
 
 This is also the workaround for games that bind input to whichever pad is "player one" — Sunshine's virtual gamepad exists before the app command runs, so the game finds a controller at startup. God of War Ragnarök needs exactly that: launching it *from* a Steam Remote Play client starts the game first and connects the controller seconds later, and the game then ignores it for the rest of the session.
 
+### Native Wayland games and the Steam overlay
+
+SDL3, and sdl2-compat on top of it, opens a native Wayland window. Steam cannot see which Wayland window has focus, so over Sunshine it keeps the controller in its Desktop configuration: Guide opens the in-game overlay, but the pad cannot navigate it. Put `rpd-stream-x11` in front of the command to run the game under XWayland only while a Sunshine session holds the dummy:
+
+```
+/home/<user>/.local/bin/rpd-stream-x11 mangohud %command%
+```
+
+On the desktop the game stays native Wayland and keeps HDR. Steam's PATH has no `~/.local/bin`, so the launch option needs the full path.
+
 ## Design notes
 
 **Atomic layout changes.** Every switch is a single `kscreen-doctor` invocation. Mid-transition KWin logs `There are no outputs - creating placeholder screen`; atomicity is the only reason that isn't a visible failure.

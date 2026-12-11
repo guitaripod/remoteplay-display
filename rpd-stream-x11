@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Run a native SDL game under XWayland while a Sunshine session holds the dummy display.
+#
+# SDL3 (and sdl2-compat on top of it) opens a native Wayland window by default. Steam is an
+# X11 client and cannot see which Wayland window has focus, so during a stream it leaves the
+# controller in its Desktop configuration: the Guide button opens the in-game overlay, but
+# the overlay never takes the controller and cannot be navigated. An XWayland window gives
+# Steam its focus back. Outside a stream nothing changes, so the desktop keeps native
+# Wayland and its HDR. Use in front of the command in a launch option (Steam's PATH has no
+# ~/.local/bin, so give the full path):
+#
+#   /home/<user>/.local/bin/rpd-stream-x11 mangohud %command%
+set -euo pipefail
+
+STATE="${XDG_STATE_HOME:-$HOME/.local/state}/remoteplay-display/state.json"
+
+## True while remoteplay-display holds the dummy for a Sunshine session.
+sunshine_streaming() {
+    python3 -c '
+import json, sys
+try:
+    state = json.load(open(sys.argv[1]))
+except (OSError, ValueError):
+    sys.exit(1)
+sys.exit(0 if state.get("active") and state.get("owner") == "sunshine" else 1)
+' "$STATE"
+}
+
+if [ -z "${SDL_VIDEODRIVER:-}" ] && sunshine_streaming; then
+    export SDL_VIDEODRIVER=x11
+fi
+
+exec "$@"
