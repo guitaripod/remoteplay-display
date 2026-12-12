@@ -38,7 +38,7 @@ Cadence matters because Sunshine samples the scanout rather than the game's swap
 
 ## Install
 
-Requires KDE Plasma 6 (`kscreen-doctor`), PipeWire (`pactl`), Python 3.11+, and a dummy plug.
+Requires KDE Plasma 6 (`kscreen-doctor`), PipeWire (`pactl`), Python 3.11+, and a dummy plug or a [virtual output](#virtual-output).
 
 ```sh
 git clone https://github.com/guitaripod/remoteplay-display
@@ -78,6 +78,9 @@ The service handles Steam sessions automatically. Every layout carries an owner 
 | key | default | meaning |
 | --- | --- | --- |
 | `dummy` | `HDMI-A-2` | connector name of the dummy plug |
+| `dummy_in_layout` | `false` | treat the dummy as part of the desktop layout: its own pre-session state (enabled, mode, position) is saved and put back afterwards instead of always disabling it |
+| `virtual` | `false` | stream from a KWin virtual output created per session instead of `dummy`; see [Virtual output](#virtual-output) |
+| `virtual_name` | `RPD` | the virtual output appears as `Virtual-<name>` |
 | `mode` | `auto` | `auto`, or a pinned mode like `1920x1080@120` |
 | `min_mode` | `1920x1080` | never pick a host mode smaller than this |
 | `fallback_mode` | `1920x1080@120` | used when no recent client hint is available |
@@ -140,6 +143,21 @@ sudo ./install-edid.sh DP-3 340
 Every derated set keeps the exact-cadence property Sunshine needs, and only lists refresh rates a Moonlight client actually asks for; the sets differ in how high they can reach. Drop the argument once the plug can carry the full table.
 
 Two plugs measured so far, both on DP-3 of an RTX PRO 6000: the first topped out near **160 MHz**, which collapsed the full table to the 640x480 fallback; its replacement carries **340 MHz** — 1920x1200@120 and 1920x1080@120 pass, 1920x1080@150 and above do not. Neither comes close to the 600 MHz an HDMI dummy allows, so re-measure every plug rather than trusting its marketing.
+
+## Virtual output
+
+No plug at all: with `virtual = true` each session creates a KWin virtual output at exactly the client's geometry — 3840x2160@165 for a 4K165 TV — makes it the only output, and removes it when the session ends. A plug's EDID cannot do that past 4K60, because HDMI 2.1 FRL and DSC only come up against a real receiver.
+
+`rpd-virtual-output` holds the output: KWin keeps a virtual output alive exactly as long as the screencast stream that created it. KWin only offers that protocol to executables named by a `.desktop` file carrying `X-KDE-Wayland-Interfaces`, so `install.sh` builds the helper, copies it to `~/.local/bin` and writes that grant — no portal dialog, ever.
+
+Sunshine must use `capture = kwin`. The portal remembers its grant per monitor and a virtual output is new every session; KWin capture is granted once, per executable, by the `.desktop` file Sunshine ships. `doctor` warns otherwise.
+
+Limits:
+
+- **SDR only, for now.** As of Plasma 6.8, KWin's virtual outputs have no HDR capability and its screencasts are 8-bit sRGB. 10-bit and HDR screen capture are planned for Plasma 6.9.
+- **Refresh lands a few mHz off.** KWin derives a custom mode's rate from CVT timings; the request is nudged through libxcvt, so 3840x2160@165 lands on 164.9996.
+- **KWin treats every virtual output as the same one.** It matches saved layouts by EDID and virtual outputs have none, so a layout that once recorded a virtual output as disabled makes the next one start disabled, and KWin then refuses to stream it. The helper holds such an output instead of exiting, the session enables it, and KWin re-saves the layout with it on. Restores never disable the virtual output for the same reason; it disappears when its helper exits.
+- **Custom modes accumulate.** KWin remembers them per output name; a mode within 0.01 Hz of the request is reused rather than added again.
 
 ## Sunshine / Moonlight
 

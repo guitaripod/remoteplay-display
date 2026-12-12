@@ -38,6 +38,9 @@ LOG_MAX_BYTES = 2 * 1024 * 1024
 
 DEFAULTS = {
     "dummy": "HDMI-A-2",
+    "dummy_in_layout": "false",
+    "virtual": "false",
+    "virtual_name": "RPD",
     "mode": "auto",
     "min_mode": "1920x1080",
     "fallback_mode": "1920x1080@120",
@@ -166,7 +169,7 @@ def _parse_output(raw: dict) -> Output:
     return Output(
         name=raw["name"],
         connected=bool(raw.get("connected")),
-        enabled=bool(raw.get("enabled")),
+        enabled=bool(raw.get("enabled", raw.get("connected") and raw.get("currentModeId"))),
         priority=int(raw.get("priority") or 0),
         pos=(int(pos.get("x", 0)), int(pos.get("y", 0))),
         scale=float(raw.get("scale") or 1.0),
@@ -193,15 +196,27 @@ def apply_targets(targets: list[Target]) -> None:
             args.append(f"output.{target.name}.position.{target.pos[0]},{target.pos[1]}")
         if target.scale is not None:
             args.append(f"output.{target.name}.scale.{target.scale:g}")
-        if target.rotation in ROTATION_NAMES and target.rotation != 1:
+        if target.rotation in ROTATION_NAMES:
             args.append(f"output.{target.name}.rotation.{ROTATION_NAMES[target.rotation]}")
-        if target.priority is not None and target.priority > 0:
-            args.append(f"output.{target.name}.priority.{target.priority}")
         args.append(f"output.{target.name}.enable")
         if target.hdr is not None:
             state = "enable" if target.hdr else "disable"
             args.append(f"output.{target.name}.hdr.{state}")
             args.append(f"output.{target.name}.wcg.{state}")
+    args += _priority_args(targets)
+    _kscreen_doctor(args)
+
+
+def _priority_args(targets: list[Target]) -> list[str]:
+    """Priorities go last, lowest first: KWin ignores one set on a still disabled output."""
+    ranked = sorted(
+        (t for t in targets if t.enabled and t.priority is not None and t.priority > 0),
+        key=lambda t: t.priority,
+    )
+    return [f"output.{t.name}.priority.{t.priority}" for t in ranked]
+
+
+def _kscreen_doctor(args: list[str]) -> None:
     if not args:
         return
     log(f"kscreen-doctor {' '.join(args)}")
@@ -423,6 +438,10 @@ def start_inhibitor(cfg) -> int | None:
 
 
 def stop_inhibitor(pid: int | None) -> None:
+    _terminate(pid, "idle inhibitor")
+
+
+def _terminate(pid: int | None, what: str) -> None:
     if not pid:
         return
     try:
@@ -430,7 +449,148 @@ def stop_inhibitor(pid: int | None) -> None:
     except ProcessLookupError:
         pass
     except OSError as exc:
-        log(f"could not stop idle inhibitor {pid}: {exc}")
+        log(f"could not stop {what} {pid}: {exc}")
+
+
+VIRTUAL_HELPER = "rpd-virtual-output"
+
+
+def dummy_output_name(cfg) -> str:
+    """The output a session streams from: the configured connector, or the virtual one."""
+    if _enabled(cfg, "virtual"):
+        return f"Virtual-{cfg['virtual_name'].strip() or 'RPD'}"
+    return cfg["dummy"].strip()
+
+
+def virtual_helper_path() -> Path:
+    """The installed helper, never a symlink into the checkout.
+
+    KWin grants zkde_screencast by matching the client's resolved executable against
+    the Exec line of a .desktop file, so the binary has to live where install.sh's
+    permission file says it does.
+    """
+    bin_dir = os.environ.get("XDG_BIN_HOME") or str(Path.home() / ".local/bin")
+    return Path(bin_dir) / VIRTUAL_HELPER
+
+
+def virtual_geometry(cfg, hint) -> tuple[int, int, float]:
+    """Size a virtual output to the client exactly; there are no fixed modes to choose from.
+
+    A pinned `mode` wins, then the client's own geometry, then `fallback_mode`. Clients
+    smaller than `min_mode` are scaled up at their own aspect ratio, for the same reason
+    the scorer honours it: games that remember a resolution keep rendering at it.
+    """
+    spec = cfg["mode"].strip()
+    pinned = parse_mode_spec(spec) if spec.lower() != "auto" else None
+    width, height, fps = (pinned or hint or parse_mode_spec(cfg["fallback_mode"])
+                          or (1920, 1080, 60.0))
+    if not pinned:
+        floor = parse_mode_spec(cfg["min_mode"])
+        if floor and height < floor[1]:
+            width, height = round(width * floor[1] / height / 2) * 2, floor[1]
+    return width, height, fps
+
+
+CADENCE_TOLERANCE = 0.01
+
+
+def custom_mode_request(width: int, height: int, fps: float) -> tuple[int, str, float]:
+    """The addCustomMode refresh and blanking whose real rate lands closest to `fps`.
+
+    KWin builds a custom mode with libxcvt, whose pixel clock moves in 250 kHz steps, so
+    asking for 165 Hz at 4K yields 164.938 Hz: a repeated frame every 16 s for a 165 fps
+    client. Running the same libxcvt here and nudging the request finds a rate within a
+    few mHz instead. Without libxcvt the plain request is used.
+    """
+    plain = (round(fps * 1000), "reduced", fps)
+    try:
+        import ctypes
+        lib = ctypes.CDLL("libxcvt.so.0")
+    except OSError:
+        return plain
+
+    class Info(ctypes.Structure):
+        _fields_ = [
+            ("hdisplay", ctypes.c_uint32), ("vdisplay", ctypes.c_uint32),
+            ("vrefresh", ctypes.c_float), ("hsync", ctypes.c_float),
+            ("dot_clock", ctypes.c_uint64),
+            ("hsync_start", ctypes.c_uint16), ("hsync_end", ctypes.c_uint16),
+            ("htotal", ctypes.c_uint16), ("vsync_start", ctypes.c_uint16),
+            ("vsync_end", ctypes.c_uint16), ("vtotal", ctypes.c_uint16),
+            ("mode_flags", ctypes.c_uint32),
+        ]
+
+    lib.libxcvt_gen_mode_info.restype = ctypes.POINTER(Info)
+    lib.libxcvt_gen_mode_info.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_float,
+                                          ctypes.c_bool, ctypes.c_bool]
+    libc = ctypes.CDLL(None)
+
+    def real_rate(mhz: int, reduced: bool) -> float:
+        ptr = lib.libxcvt_gen_mode_info(width, height, mhz / 1000, reduced, False)
+        info = ptr.contents
+        rate = info.dot_clock * 1000 / (info.htotal * info.vtotal)
+        libc.free(ptr)
+        return rate
+
+    target = round(fps * 1000)
+    candidates = (
+        (mhz, "reduced" if reduced else "full", real_rate(mhz, reduced))
+        for reduced in (True, False)
+        for mhz in range(target - 1000, target + 1001)
+    )
+    return min(candidates, key=lambda c: abs(c[2] - fps))
+
+
+def start_virtual(cfg, hint) -> tuple[int, Mode] | None:
+    """Create the virtual output at the client's geometry and return (helper pid, mode)."""
+    helper = virtual_helper_path()
+    if not os.access(helper, os.X_OK):
+        log(f"virtual output helper {helper} is not installed; run install.sh")
+        return None
+    name = dummy_output_name(cfg)
+    width, height, fps = virtual_geometry(cfg, hint)
+    try:
+        with LOG_PATH.open("a", encoding="utf-8") as errlog:
+            child = subprocess.Popen(
+                [str(helper), name.removeprefix("Virtual-"), str(width), str(height)],
+                start_new_session=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=errlog,
+            )
+    except OSError as exc:
+        log(f"could not start {helper}: {exc}")
+        return None
+
+    timeout = float(cfg["settle_timeout"])
+    outputs = wait_until(lambda snap: name in snap or child.poll() is not None, timeout)
+    if outputs is None or name not in outputs:
+        log(f"{name} did not appear; see {helper.name} errors above")
+        _terminate(child.pid, "virtual output")
+        return None
+
+    have = outputs[name].match_mode(width, height, fps)
+    if have is None or abs(have.refresh - fps) > CADENCE_TOLERANCE:
+        mhz, blanking, expected = custom_mode_request(width, height, fps)
+        try:
+            _kscreen_doctor([f"output.{name}.addCustomMode.{width}.{height}.{mhz}.{blanking}"])
+        except KScreenError as exc:
+            log(f"could not add {width}x{height}@{fps:g} to {name}: {exc}")
+        else:
+            log(f"{name}: requested {mhz} mHz {blanking} for {fps:g} Hz, "
+                f"KWin should land on {expected:.4f}")
+        outputs = wait_until(
+            lambda snap: name in snap
+            and any(abs(m.refresh - fps) < 1 for m in snap[name].modes),
+            timeout,
+        ) or read_outputs()
+
+    mode = outputs[name].match_mode(width, height, fps) if name in outputs else None
+    if mode is None:
+        log(f"{name} offers no {width}x{height} mode")
+        _terminate(child.pid, "virtual output")
+        return None
+    return child.pid, mode
 
 
 KWIN_VD = ("org.kde.KWin", "/VirtualDesktopManager", "org.kde.KWin.VirtualDesktopManager")
@@ -497,23 +657,71 @@ def leave_scratch_desktop(state: dict) -> None:
         log(f"could not remove the scratch virtual desktop: {exc}")
 
 
+def _real_output_up(dummy_name: str, enabled: bool = False) -> bool:
+    try:
+        outputs = read_outputs()
+    except KScreenError:
+        return False
+    return any(
+        o.connected and (o.enabled or not enabled)
+        and o.name != dummy_name and not o.name.startswith("Virtual-")
+        for o in outputs.values()
+    )
+
+
+def _drop_orphan_virtual(state: dict, settle_timeout: float) -> None:
+    pid = state.get("orphan_virtual_pid")
+    _terminate(pid, "leftover virtual output")
+    name = state.get("dummy", "")
+    if name:
+        wait_until(lambda snap: name not in snap, settle_timeout)
+    clear_state()
+
+
+def reap_orphan_virtual(cfg) -> None:
+    """Remove a virtual output left up because no real monitor was on, once one is back."""
+    if not read_state().get("orphan_virtual_pid"):
+        return
+    with StateLock():
+        state = read_state()
+        if not state.get("orphan_virtual_pid") or state.get("active"):
+            return
+        if not _real_output_up(state.get("dummy", "")):
+            return
+        log("a real monitor is back; removing the leftover virtual output")
+        _drop_orphan_virtual(state, float(cfg["settle_timeout"]))
+
+
 def activate(cfg, owner: str, hint=None) -> bool:
     with StateLock():
         state = read_state()
         if state.get("active"):
             log(f"already in remote mode (owner={state.get('owner')})")
             return True
+        if state.get("orphan_virtual_pid"):
+            log("removing the leftover virtual output before a new session")
+            _drop_orphan_virtual(state, float(cfg["settle_timeout"]))
 
+        dummy_name = dummy_output_name(cfg)
+        virtual_pid = None
+        if _enabled(cfg, "virtual"):
+            created = start_virtual(cfg, hint)
+            if created is None:
+                return False
+            virtual_pid, mode = created
+            reason = "virtual output sized for the client"
         outputs = read_outputs()
-        dummy_name = cfg["dummy"].strip()
         dummy = outputs.get(dummy_name)
         if dummy is None or not dummy.connected:
             log(f"dummy output {dummy_name!r} is not connected; refusing to switch")
+            _terminate(virtual_pid, "virtual output")
             return False
         if not dummy.modes:
             log(f"dummy output {dummy_name!r} reports no modes; refusing to switch")
+            _terminate(virtual_pid, "virtual output")
             return False
 
+        keep_dummy = _enabled(cfg, "dummy_in_layout") and virtual_pid is None
         snapshot = [
             {
                 "name": o.name,
@@ -523,13 +731,17 @@ def activate(cfg, owner: str, hint=None) -> bool:
                 "scale": o.scale,
                 "rotation": o.rotation,
                 "mode": _mode_record(o),
+                "hdr": o.hdr_enabled if o.hdr_capable else None,
             }
             for o in outputs.values()
-            if o.connected and o.name != dummy_name
+            if o.connected and (keep_dummy or o.name != dummy_name)
         ]
         _repair_snapshot(snapshot)
         disabled = [o.name for o in outputs.values() if o.name != dummy_name and o.enabled]
-        attempts = _switch_attempts(dummy, cfg, hint)
+        if virtual_pid is None:
+            attempts = _switch_attempts(dummy, cfg, hint)
+        else:
+            attempts = [(mode, reason, hdr) for hdr in _hdr_choices(dummy, cfg)]
 
         write_state({
             "active": True,
@@ -538,7 +750,9 @@ def activate(cfg, owner: str, hint=None) -> bool:
             "mode": str(attempts[0][0]),
             "since": datetime.now().isoformat(timespec="seconds"),
             "snapshot": snapshot,
+            "keep_dummy": keep_dummy,
             "inhibitor_pid": None,
+            "virtual_pid": virtual_pid,
         })
         settle = min(ATTEMPT_SETTLE_SECONDS, float(cfg["settle_timeout"]))
         lit = None
@@ -562,8 +776,9 @@ def activate(cfg, owner: str, hint=None) -> bool:
         if lit is None:
             log(f"ERROR: {dummy_name} would not light at any of {len(attempts)} attempts; "
                 "restoring the desktop so the session streams it as-is")
-            _restore(snapshot, dummy_name, float(cfg["settle_timeout"]))
-            clear_state()
+            ok = _restore(snapshot, dummy_name, float(cfg["settle_timeout"]), keep_dummy,
+                          virtual=virtual_pid is not None)
+            _release_virtual(virtual_pid, dummy_name, ok)
             return False
 
         state = read_state()
@@ -584,15 +799,15 @@ def _switch_attempts(dummy: Output, cfg, hint) -> list[tuple[Mode, str, bool | N
     A rejected modeset leaves KWin rendering nothing until a later configuration succeeds,
     so the list is short: the best few modes, each verified before the session starts.
     """
-    if not dummy.hdr_capable:
-        hdr_choices: list[bool | None] = [None]
-    elif _wants_hdr(cfg):
-        hdr_choices = [True, False]
-    else:
-        hdr_choices = [False]
     attempts = [(mode, reason, hdr) for mode, reason in rank_dummy_modes(dummy, cfg, hint)
-                for hdr in hdr_choices]
+                for hdr in _hdr_choices(dummy, cfg)]
     return attempts[:MAX_SWITCH_ATTEMPTS]
+
+
+def _hdr_choices(dummy: Output, cfg) -> list[bool | None]:
+    if not dummy.hdr_capable:
+        return [None]
+    return [True, False] if _wants_hdr(cfg) else [False]
 
 
 def _dummy_lit(snapshot: dict[str, Output], name: str, mode: Mode, hdr: bool | None) -> bool:
@@ -661,13 +876,35 @@ def deactivate(cfg, force: bool = False, owner: str | None = None) -> bool:
         stop_inhibitor(state.get("inhibitor_pid"))
         leave_scratch_desktop(state)
         ok = _restore(state.get("snapshot") or [], state.get("dummy", ""),
-                      float(cfg["settle_timeout"]))
-        clear_state()
+                      float(cfg["settle_timeout"]), bool(state.get("keep_dummy")),
+                      virtual=bool(state.get("virtual_pid")))
+        ok = _release_virtual(state.get("virtual_pid"), state.get("dummy", ""), ok)
         log("desktop layout restored" if ok else "desktop layout restore incomplete")
         return ok
 
 
-def _restore(snapshot: list[dict], dummy_name: str, settle_timeout: float) -> bool:
+def _release_virtual(virtual_pid: int | None, dummy_name: str, restored: bool) -> bool:
+    """Clear the session, keeping its virtual output until a real monitor is lit again."""
+    if virtual_pid and restored and _real_output_up(dummy_name, enabled=True):
+        _terminate(virtual_pid, "virtual output")
+    elif virtual_pid:
+        write_state({"orphan_virtual_pid": virtual_pid, "dummy": dummy_name})
+        log("leaving the virtual output up until a real monitor is connected")
+        return False
+    clear_state()
+    return restored
+
+
+def _restore(snapshot: list[dict], dummy_name: str, settle_timeout: float,
+             keep_dummy: bool = False, virtual: bool = False) -> bool:
+    """Put the saved layout back.
+
+    A virtual dummy is left enabled: KWin saves every layout it is given keyed by the
+    set of outputs present, and replays it when that set recurs. Disabling the virtual
+    output here would record it as off, so the next session's virtual output would be
+    created disabled and KWin would refuse to stream it. It goes away when its helper
+    exits instead, right after this returns.
+    """
     try:
         outputs = read_outputs()
     except KScreenError as exc:
@@ -676,7 +913,7 @@ def _restore(snapshot: list[dict], dummy_name: str, settle_timeout: float) -> bo
 
     targets: list[Target] = []
     for entry in snapshot:
-        if entry["name"] == dummy_name:
+        if entry["name"] == dummy_name and not keep_dummy:
             continue
         output = outputs.get(entry["name"])
         if output is None or not output.connected:
@@ -701,13 +938,14 @@ def _restore(snapshot: list[dict], dummy_name: str, settle_timeout: float) -> bo
             scale=entry.get("scale"),
             rotation=entry.get("rotation"),
             priority=entry.get("priority"),
+            hdr=entry.get("hdr"),
         ))
 
     if not any(t.enabled for t in targets):
         log("WARNING: no saved output is connected; keeping the dummy enabled")
         if dummy_name in outputs:
             targets.append(Target(name=dummy_name, enabled=True))
-    elif dummy_name in outputs:
+    elif dummy_name in outputs and not keep_dummy and not virtual:
         targets.insert(0, Target(name=dummy_name, enabled=False))
 
     if not targets:
@@ -721,12 +959,37 @@ def _restore(snapshot: list[dict], dummy_name: str, settle_timeout: float) -> bo
     expected = {t.name for t in targets if t.enabled}
     settled = wait_until(
         lambda snap: expected <= {o.name for o in snap.values() if o.enabled}
-        and dummy_name not in {o.name for o in snap.values() if o.enabled} - expected,
+        and (virtual or dummy_name not in {o.name for o in snap.values() if o.enabled} - expected),
         settle_timeout,
     )
     if settled is None:
         log(f"WARNING: {dummy_name} did not settle as expected after restore")
-    return settled is not None
+        return False
+    return _ensure_priorities(targets, settled, settle_timeout)
+
+
+def _ensure_priorities(targets: list[Target], snap: dict[str, Output],
+                       settle_timeout: float) -> bool:
+    wanted = {t.name: t.priority for t in targets
+              if t.enabled and t.priority is not None and t.priority > 0}
+
+    def stuck(outputs: dict[str, Output]) -> bool:
+        return all(outputs.get(n) is not None and outputs[n].priority == p
+                   for n, p in wanted.items())
+
+    if stuck(snap):
+        return True
+    actual = {n: snap[n].priority if n in snap else None for n in wanted}
+    log(f"priorities did not stick (want {wanted}, got {actual}); re-applying")
+    try:
+        _kscreen_doctor(_priority_args(targets))
+    except KScreenError as exc:
+        log(f"priority re-apply failed: {exc}")
+        return False
+    if wait_until(stuck, settle_timeout) is None:
+        log("WARNING: priorities still do not match after re-applying")
+        return False
+    return True
 
 
 def cmd_on(cfg, args) -> int:
@@ -800,7 +1063,8 @@ def cmd_rescue(cfg, _args) -> int:
     connected outputs changes, so a hand-written kscreen-doctor call with stale ids
     silently fails. This resolves them fresh.
     """
-    dummy_name = cfg["dummy"].strip()
+    dummy_name = dummy_output_name(cfg)
+    keep_dummy = _enabled(cfg, "dummy_in_layout") and not _enabled(cfg, "virtual")
     try:
         outputs = read_outputs()
     except KScreenError as exc:
@@ -809,7 +1073,7 @@ def cmd_rescue(cfg, _args) -> int:
 
     targets, x = [], 0
     for output in outputs.values():
-        if not output.connected or output.name == dummy_name:
+        if not output.connected or (output.name == dummy_name and not keep_dummy):
             continue
         mode = max(output.modes, key=lambda m: (m.width * m.height, m.refresh), default=None)
         targets.append(Target(
@@ -830,6 +1094,7 @@ def cmd_rescue(cfg, _args) -> int:
         log(f"rescue failed: {exc}")
         return 1
     clear_state()
+    subprocess.run(["pkill", "-f", f"^{virtual_helper_path()}"], capture_output=True)
     log("rescue: desktop restored")
     return 0
 
@@ -853,7 +1118,7 @@ def cmd_status(cfg, _args) -> int:
         flag = "on " if output.enabled else "off"
         current = output.current_mode
         detail = f"{current}" if current else "-"
-        tag = "  <- dummy" if output.name == cfg["dummy"].strip() else ""
+        tag = "  <- dummy" if output.name == dummy_output_name(cfg) else ""
         print(f"  {flag} {output.name:<10} {detail:<18} pos={output.pos[0]},{output.pos[1]} "
               f"prio={output.priority}{tag}")
     return 0
@@ -870,12 +1135,23 @@ def cmd_doctor(cfg, args) -> int:
         print(f"tool:      {tool} {'ok' if found else 'MISSING'}")
         problems += 0 if found else 1
 
-    dummy_name = cfg["dummy"].strip()
+    dummy_name = dummy_output_name(cfg)
     try:
         outputs = read_outputs()
     except KScreenError as exc:
         print(f"outputs:   FAILED ({exc})")
         return 1
+
+    if _enabled(cfg, "virtual"):
+        helper = virtual_helper_path()
+        data_home = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+        grant = data_home / "applications" / f"{VIRTUAL_HELPER}.desktop"
+        ok = os.access(helper, os.X_OK) and grant.exists()
+        print(f"virtual:   {dummy_name}, created per session by {helper} "
+              f"{'ok' if ok else 'NOT INSTALLED - run install.sh'}")
+        problems += 0 if ok else 1
+        width, height, fps = virtual_geometry(cfg, client_hint(cfg, args))
+        print(f"selection: {width}x{height}@{fps:g}")
 
     print("connectors:")
     for output in outputs.values():
@@ -885,7 +1161,9 @@ def cmd_doctor(cfg, args) -> int:
         print(f"  {output.name:<10} {state:<13} edid={name!r}{mark}")
 
     dummy = outputs.get(dummy_name)
-    if dummy is None or not dummy.connected:
+    if _enabled(cfg, "virtual"):
+        pass
+    elif dummy is None or not dummy.connected:
         print(f"dummy:     NOT CONNECTED ({dummy_name}) - fix 'dummy' in {CONFIG_PATH}")
         problems += 1
     else:
@@ -928,7 +1206,16 @@ def sunshine_integration_status(dummy: str) -> str:
         (line for line in text.splitlines() if line.strip().startswith("output_name")), ""
     )
     value = output.split("=", 1)[1].strip() if "=" in output else "unset"
-    warn = "" if value == dummy else f"; WARNING output_name={value}, expected {dummy} (the dummy connector)"
+    if _enabled(load_config(), "virtual"):
+        warn = "" if value == "0" else f"; WARNING output_name={value}, expected 0"
+    else:
+        warn = "" if value == dummy else f"; WARNING output_name={value}, expected {dummy} (the dummy connector)"
+    capture = next(
+        (line.split("=", 1)[1].strip() for line in text.splitlines()
+         if re.match(r"\s*capture\s*=", line)), "unset"
+    )
+    if _enabled(load_config(), "virtual") and capture != "kwin":
+        warn += f"; WARNING capture={capture}, a virtual output needs capture = kwin"
     return f"wired via global_prep_cmd{warn}"
 
 
@@ -990,7 +1277,8 @@ class _Stopped(Exception):
 
 def cmd_watch(cfg, _args) -> int:
     auto = cfg["auto"].strip().lower() in {"1", "true", "yes", "on"}
-    log(f"watching for {STREAM_SINK} (auto={'on' if auto else 'off'}, dummy={cfg['dummy']})")
+    log(f"watching for {STREAM_SINK} (auto={'on' if auto else 'off'}, "
+        f"dummy={dummy_output_name(cfg)})")
 
     def _stop(*_signal):
         raise _Stopped()
@@ -1054,6 +1342,7 @@ def _consume_events(cfg, proc, auto: bool, known: bool) -> bool:
         pending_until = None
         last_reconcile = time.monotonic()
         known = _reconcile(cfg, auto, known)
+        reap_orphan_virtual(cfg)
     return known
 
 
@@ -1068,7 +1357,7 @@ def _reconcile(cfg, auto: bool, known: bool) -> bool:
         return present
     state = read_state()
     if present and not state.get("active"):
-        activate(cfg, owner="auto")
+        activate(cfg, owner="auto", hint=latest_capture_hint(cfg))
     elif not present and state.get("active") and state.get("owner") == "auto":
         deactivate(cfg)
     return present
