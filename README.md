@@ -154,7 +154,7 @@ Sunshine must use `capture = kwin`. The portal remembers its grant per monitor a
 
 Limits:
 
-- **SDR only, for now.** As of Plasma 6.8, KWin's virtual outputs have no HDR capability and its screencasts are 8-bit sRGB. 10-bit and HDR screen capture are planned for Plasma 6.9.
+- **SDR only, for now.** As of Plasma 6.8, KWin's virtual outputs have no HDR capability and its screencasts are 8-bit sRGB. 10-bit and HDR screen capture are planned for Plasma 6.9; once a virtual output lights in HDR, `rpd-stream-x11` leaves games in Wayland and HDR.
 - **Refresh lands a few mHz off.** KWin derives a custom mode's rate from CVT timings; the request is nudged through libxcvt, so 3840x2160@165 lands on 164.9996.
 - **KWin treats every virtual output as the same one.** It matches saved layouts by EDID and virtual outputs have none, so a layout that once recorded a virtual output as disabled makes the next one start disabled, and KWin then refuses to stream it. The helper holds such an output instead of exiting, the session enables it, and KWin re-saves the layout with it on. Restores never disable the virtual output for the same reason; it disappears when its helper exits.
 - **Custom modes accumulate.** KWin remembers them per output name; a mode within 0.01 Hz of the request is reused rather than added again.
@@ -202,6 +202,8 @@ SDL3, and sdl2-compat on top of it, opens a native Wayland window. Steam cannot 
 ```
 
 On the desktop the game stays native Wayland and keeps HDR. Steam's PATH has no `~/.local/bin`, so the launch option needs the full path.
+
+When the stream output is SDR, the wrapper also turns off Proton's Wayland driver and HDR (`PROTON_ENABLE_WAYLAND=0`, `PROTON_ENABLE_HDR=0`) for that launch. With both on, a Proton game launched straight onto the SDR virtual output drew nothing, a gray screen; with both off it renders. On an HDR stream output only the SDL setting applies.
 
 ## Design notes
 

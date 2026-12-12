@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run a native SDL game under XWayland while a Sunshine session holds the dummy display.
+# Run a game under XWayland while a Sunshine session holds the dummy display.
 #
 # SDL3 (and sdl2-compat on top of it) opens a native Wayland window by default. Steam is an
 # X11 client and cannot see which Wayland window has focus, so during a stream it leaves the
@@ -14,20 +14,27 @@ set -euo pipefail
 
 STATE="${XDG_STATE_HOME:-$HOME/.local/state}/remoteplay-display/state.json"
 
-## True while remoteplay-display holds the dummy for a Sunshine session.
-sunshine_streaming() {
+## Prints "sdr" or "hdr" while remoteplay-display holds the dummy for a Sunshine session.
+sunshine_stream() {
     python3 -c '
 import json, sys
 try:
     state = json.load(open(sys.argv[1]))
 except (OSError, ValueError):
-    sys.exit(1)
-sys.exit(0 if state.get("active") and state.get("owner") == "sunshine" else 1)
+    sys.exit()
+if state.get("active") and state.get("owner") == "sunshine":
+    print("hdr" if state.get("hdr") else "sdr")
 ' "$STATE"
 }
 
-if [ -z "${SDL_VIDEODRIVER:-}" ] && sunshine_streaming; then
+stream=$(sunshine_stream) || stream=
+if [ -n "$stream" ] && [ -z "${SDL_VIDEODRIVER:-}" ]; then
     export SDL_VIDEODRIVER=x11
+fi
+# A Proton game launched onto an SDR stream output with Wayland and HDR on drew nothing.
+if [ "$stream" = sdr ]; then
+    export PROTON_ENABLE_WAYLAND=0 PROTON_ENABLE_HDR=0
+    unset ENABLE_HDR_WSI DXVK_HDR
 fi
 
 exec "$@"
