@@ -17,6 +17,31 @@ ln -sfn "$REPO/rpd-gamescope" "$BIN/rpd-gamescope"
 ln -sfn "$REPO/rpd-stream-x11" "$BIN/rpd-stream-x11"
 ln -sfn "$REPO/remoteplay-display.service" "$UNITS/remoteplay-display.service"
 
+if command -v wayland-scanner >/dev/null && command -v cc >/dev/null \
+        && pkg-config --exists wayland-client; then
+    BUILD="$REPO/build"
+    PROTO="$REPO/protocol/zkde-screencast-unstable-v1.xml"
+    mkdir -p "$BUILD"
+    wayland-scanner client-header "$PROTO" "$BUILD/zkde-screencast-unstable-v1-client-protocol.h"
+    wayland-scanner private-code "$PROTO" "$BUILD/zkde-screencast-unstable-v1-protocol.c"
+    cc -O2 -Wall -Wextra -I"$BUILD" -o "$BUILD/rpd-virtual-output" \
+        "$REPO/rpd-virtual-output.c" "$BUILD/zkde-screencast-unstable-v1-protocol.c" \
+        $(pkg-config --cflags --libs wayland-client)
+    install -Dm755 "$BUILD/rpd-virtual-output" "$BIN/rpd-virtual-output"
+    APPS="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+    mkdir -p "$APPS"
+    cat > "$APPS/rpd-virtual-output.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=remoteplay-display virtual output
+Exec=$BIN/rpd-virtual-output
+NoDisplay=true
+X-KDE-Wayland-Interfaces=zkde_screencast_unstable_v1
+EOF
+else
+    echo "note: wayland-scanner, cc or wayland-devel missing; no virtual output helper" >&2
+fi
+
 if [ -f "$CONFIG/config.ini" ]; then
     echo "keeping existing $CONFIG/config.ini"
 else
