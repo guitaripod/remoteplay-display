@@ -57,6 +57,15 @@ connectors:
   DP-3       connected     edid='Odyssey Ark'
 ```
 
+Connector names are not always stable: with more than one GPU the kernel numbers each connector type across all of them in driver-initialisation order, so a plug can come up as `HDMI-A-1` on one boot and `HDMI-A-3` on the next. `dummy` and each `ignore` entry therefore also accept `edid:<text>`, matched case-insensitively as a substring of the connector's EDID product name or of its identity string (vendor/product block, product name and serial), among the connectors that are connected right now:
+
+```ini
+dummy = edid:Mi TV
+ignore = edid:NanoKVM
+```
+
+A `dummy` selector has to match exactly one connected output; if it matches none or several, the daemon logs why and refuses to switch, and `doctor` reports it as unresolved. An `ignore` selector for something unplugged simply resolves to nothing; one that matches several ignores all of them and warns. Selectors are resolved each time they are used, so a renumbered connector is followed. Two identical plugs whose EDID has no serial cannot be told apart this way, and `doctor` will show them both as the dummy; give each a distinct EDID, or use a connector name.
+
 ## Usage
 
 ```sh
@@ -77,7 +86,7 @@ The service handles Steam sessions automatically. Every layout carries an owner 
 
 | key | default | meaning |
 | --- | --- | --- |
-| `dummy` | `HDMI-A-2` | connector name of the dummy plug |
+| `dummy` | `HDMI-A-2` | the dummy plug: a connector name, or `edid:<text>` to find it by its EDID (see below) |
 | `mode` | `auto` | `auto`, or a pinned mode like `1920x1080@120` |
 | `min_mode` | `1920x1080` | never pick a host mode smaller than this |
 | `fallback_mode` | `1920x1080@120` | used when no recent client hint is available |
@@ -89,6 +98,12 @@ The service handles Steam sessions automatically. Every layout carries an owner 
 | `steam_log` | `~/.steam/steam/logs/streaming_log.txt` | where to read the client capture hint |
 | `capture_hint_max_age` | `120` | seconds before a capture hint is considered stale |
 | `settle_timeout` | `10.0` | seconds to wait for KWin to apply a layout |
+| `staged` | *(empty)* | connector names of outputs to switch in their own stage: disabled first and, on restore, re-enabled last, matched by EDID so renumbering does not matter. For setups that cannot change every output in one modeset (outputs sharing a pipe budget with the primary, sinks behind a dock or MST hub that re-enumerate) |
+| `stage_gap` | `0.5` | seconds between disabling the staged outputs and switching the rest |
+| `stage_settle` | `3.0` | on restore, how long the set of connected outputs must stay unchanged before the staged outputs are re-enabled |
+| `rescue_max_refresh` | `0` | cap on the refresh rate `rescue` picks per output; 0 means highest available |
+| `focus_game` | `true` | after switching, keep the streamed game's window focused on the dummy (see below) |
+| `ignore` | *(empty)* | connector names or `edid:<text>` selectors this daemon never snapshots, disables, enables or rescues |
 
 ## Dummy EDID
 
@@ -192,6 +207,8 @@ On the desktop the game stays native Wayland and keeps HDR. Steam's PATH has no 
 **Mode ids, not mode names.** A dummy plug commonly exposes several distinct modes sharing one name — one tested plug has two different modes both called `1920x1080@60`. Layouts are therefore snapshotted as `(width, height, refresh)` and re-resolved against the live mode list at apply time. This is load-bearing rather than theoretical: KWin renumbers mode ids whenever connectors re-enumerate, so a monitor power-cycle mid-session is enough to invalidate them.
 
 **Verification, not fire-and-forget.** After applying, state is polled every 250ms until the expected outputs are enabled and the dummy's mode size matches, with one retry before failing loudly. Position and priority are deliberately not asserted, because KWin normalizes output geometry and asserting it produces false failures.
+
+**Game focus.** A game can have its window up before the dummy is the only output, and disabling the output it was on leaves it unfocused, so Steam captures the (black) desktop instead. After the switch the daemon reads the game's PIDs from Steam's host log and runs a small KWin script over D-Bus that moves those windows to the current desktop and activates the largest window of the most recently started process -- launchers first, the real game last. It re-runs whenever the host log shows a new process or window, so a launcher handing off to the game is followed, and is a no-op when the right window is already active. `focus_game = false` turns it off.
 
 **Idle inhibition.** A detached child holds `org.freedesktop.ScreenSaver.Inhibit` plus a logind `idle:sleep` block for the duration of a session. Gamepad-only input may not reset KWin's idle timer, and a blanked dummy means a black stream with no local display to notice it on.
 
