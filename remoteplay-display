@@ -1370,7 +1370,8 @@ def _reap_orphaned_sunshine_layout(cfg, names: list[str]) -> None:
     exits (a `steam steam://close/...` that starts Steam instead of messaging it) blocks
     the global undo forever and strands the desktop on the dummy. Sunshine's own null sink
     exists for exactly the life of a session, so once it has been seen and is gone again,
-    the session is over whatever the undo chain is doing.
+    the session is over whatever the undo chain is doing. A client that only disconnects
+    takes the sink too, but its app keeps running for a resume, so Sunshine's log decides.
     """
     state = read_state()
     if not (state.get("active") and state.get("owner") == "sunshine"):
@@ -1383,9 +1384,25 @@ def _reap_orphaned_sunshine_layout(cfg, names: list[str]) -> None:
                     state["sunshine_sink_seen"] = True
                     write_state(state)
         return
-    if state.get("sunshine_sink_seen"):
-        log("Sunshine's session sink is gone but its undo never ran; restoring the desktop")
+    if state.get("sunshine_sink_seen") and sunshine_app_ended():
+        log("Sunshine's app has ended but its undo never ran; restoring the desktop")
         deactivate(cfg, owner="sunshine")
+
+
+SUNSHINE_LOG_EVENT = re.compile(
+    r"(Executing Do Cmd|App exited|Process terminated|Executing Undo Cmd)"
+)
+
+
+def sunshine_app_ended() -> bool:
+    """Whether Sunshine's log says its last session's app has ended; True without a log."""
+    path = CONFIG_HOME / "sunshine" / "sunshine.log"
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return True
+    events = SUNSHINE_LOG_EVENT.findall(text)
+    return not events or events[-1] != "Executing Do Cmd"
 
 
 def _recover_stale_state(cfg) -> None:
