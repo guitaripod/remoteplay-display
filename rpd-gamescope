@@ -40,4 +40,5 @@ fi
 # to the first pad it sees then reads a mouse axis as a stick and finds no buttons.
 export SDL_GAMECONTROLLER_IGNORE_DEVICES="${SDL_GAMECONTROLLER_IGNORE_DEVICES:-0x0fac/0x1ade,0xbeef/0xdead}"
 
-exec gamescope $flags "$@"
+read -ra display_flags <<<"$flags"
+exec gamescope "${display_flags[@]}" "$@"

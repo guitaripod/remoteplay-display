@@ -24,7 +24,9 @@ fi
 ## same "SteamLaunch AppId=<id>" banner before the game itself, distinguished only by the
 ## Install=1 argument, so that one must not count as the game.
 running() {
-    pgrep -a -f "SteamLaunch AppId=${LAUNCH_ID}" 2>/dev/null | grep -qv "Install=1"
+    local reapers
+    reapers=$(pgrep -a -f "SteamLaunch AppId=${LAUNCH_ID}" 2>/dev/null | grep -v "Install=1")
+    [ -n "$reapers" ]
 }
 
 ## Block until the game is up, or fail after START_TIMEOUT so a broken launch cannot hang forever.
