@@ -1,44 +1,24 @@
 # remoteplay-display
 
-Routes Steam Remote Play and Sunshine sessions to a dummy HDMI plug on KDE Plasma Wayland. While a client is connected the dummy becomes the host's **only** output, at whatever resolution and refresh rate best feeds that client; when the session ends the previous layout comes back exactly — same modes, positions, scales, priorities.
+[![test](https://github.com/guitaripod/remoteplay-display/actions/workflows/test.yml/badge.svg)](https://github.com/guitaripod/remoteplay-display/actions/workflows/test.yml)
 
-## Why
+Stream games from a KDE Plasma desktop at the client's resolution and refresh rate, not your monitor's.
 
-A dummy plug does not stop your monitors from lighting up — Linux happily scans out to a powered-off display, so nothing was waking them in the first place. What it actually fixes:
+When a Steam Remote Play or Sunshine session starts, every monitor goes dark and a dummy plug becomes the only display, in the mode that best fits the device you are playing on. When the session ends, your desktop comes back exactly as it was: modes, positions, scales, rotation and priorities.
 
-- **The game renders at your desktop's resolution.** A game streamed to a Steam Deck otherwise renders at your monitor's native 4K165 and gets scaled down to 1280x800 — a lot of GPU and encoder work thrown away.
-- **Powering monitors off mid-session reshuffles the desktop.** DisplayPort and HDMI both drop the link when a display loses power, and KWin re-lays-out your outputs underneath the running game.
+```
+             desktop                          streaming to a Steam Deck
+  DP-1  3840x2160 @ 144   on                  DP-1                    off
+  DP-3  3840x2160 @ 144   on      ------>     DP-3                    off
+  DP-4  3840x2160 @ 165   on      <------     DP-4                    off
+  DP-2  dummy plug        off                 DP-2  1920x1200 @ 90    on
+```
 
-Making the dummy the sole output solves both, and makes the monitors' power state irrelevant.
-
-## How it detects a session
-
-Steam's streaming host loads a PipeWire null sink named `steam-streaming-playback` when a session starts and unloads it when the session ends. That sink is the trigger — being live system state rather than a log line, it can be watched as an event (`pactl subscribe`) *and* re-queried at any time to recover from a missed event or a crash, which tailing `streaming_log.txt` cannot.
-
-Steam does write `Maximum capture: WxH F FPS` a few milliseconds before loading the sink, so the client's ceiling is readable the instant the trigger fires. A Steam Deck OLED reports `1280x800 89.00 FPS`.
-
-Sunshine has no equivalent marker and needs none: it runs `global_prep_cmd` around every session and hands the stream geometry to it in the environment, so it calls this tool directly. See [Sunshine / Moonlight](#sunshine--moonlight).
-
-## Mode selection
-
-The client's geometry comes from the first source that answers: an explicit `--client WxH@FPS`, Sunshine's `SUNSHINE_CLIENT_*` environment, then Steam's capture line.
-
-With `mode = auto` the dummy's mode is scored per client at session start, maximizing lexicographically:
-
-1. Can the mode feed the client's frame rate (`refresh >= client_fps - 1`)
-2. Aspect ratio proximity to the client
-3. Cadence: how close `refresh / client_fps` is to a whole number
-4. Does the mode cover the client's resolution
-5. Pixel count proximity to the client
-6. Highest refresh rate
-
-Refresh outranks resolution deliberately: downscaling 1080p to a Deck's 800p costs very little perceptually, while 60 fps versus 90 fps is felt immediately. Aspect ratio outranks pixel count because otherwise a 16:9 client can be handed a 21:9 host mode that merely happens to have a closer pixel count.
-
-Cadence matters because Sunshine samples the scanout rather than the game's swapchain. A 119.88 Hz host feeding a 90 fps client cannot divide evenly, so every fourth frame repeats and motion judders at a steady 90 fps — visible, and untouchable by bitrate or codec. Without the cadence term a 45 fps client would take 119.88 Hz (2.66×) over 89.93 Hz (2×) purely because it is faster.
+I wrote it because a game streamed to a Steam Deck otherwise renders at the monitor's 4K and is scaled down to 1280x800, which wastes most of the GPU and encoder work. A 144 Hz monitor also cannot feed a 90 fps stream evenly, so motion judders at any bitrate. And switching a monitor off mid-game makes KWin rearrange the desktop under the game.
 
 ## Install
 
-Requires KDE Plasma 6 (`kscreen-doctor`), PipeWire (`pactl`), Python 3.11+, and a dummy plug.
+You need KDE Plasma 6 on Wayland, PipeWire, Python 3.11 or newer, and an HDMI or DisplayPort dummy plug.
 
 ```sh
 git clone https://github.com/guitaripod/remoteplay-display
@@ -46,167 +26,163 @@ cd remoteplay-display
 ./install.sh
 ```
 
-That symlinks the script and the user service into place, seeds `~/.config/remoteplay-display/config.ini`, enables the service and runs `doctor`. Both are symlinks, so edits in the checkout are live with no reinstall step.
-
-Then point `dummy` at your plug's connector. `doctor` lists every connector with its EDID product name, which usually makes it obvious:
+This links the commands into `~/.local/bin`, starts a user service and runs `remoteplay-display doctor`, which lists your displays:
 
 ```
 connectors:
-  HDMI-A-1   connected     edid='Odyssey G5'
-  HDMI-A-2   connected     edid='Mi TV'  <- configured dummy
-  DP-3       connected     edid='Odyssey Ark'
+  DP-1       connected     edid='LG TV SSCR2'
+  DP-2       connected     edid='LINDY32118_V0'
 ```
 
-## Usage
+Then tell it which one is the plug. There are two ways:
 
-```sh
-remoteplay-display status    # current mode, session state, output layout
-remoteplay-display on        # switch to dummy-only now
-remoteplay-display off       # restore the saved layout
-remoteplay-display toggle
-remoteplay-display doctor    # self-check
-```
+- **Give the plug better modes (recommended).** Follow [Dummy EDID](#dummy-edid). The plug is then found automatically, whichever port it is on.
+- **Use the plug as it is.** Set `dummy = edid:LINDY32118_V0` in `~/.config/remoteplay-display/config.ini` and restart the service with `systemctl --user restart remoteplay-display`.
 
-`on` takes `--client WxH@FPS` to pick the mode for a specific client, and both `on` and `off` take `--owner NAME`.
+Steam Remote Play needs nothing more. Sunshine needs one line, below. `./install.sh --uninstall` removes everything except your settings.
 
-The service handles Steam sessions automatically. Every layout carries an owner — `auto` for the daemon, `sunshine` for prep commands, `manual` otherwise — and `off --owner NAME` only restores a layout with that tag. So the daemon never unwinds a Sunshine session, Sunshine never unwinds a Steam one, and a bare `off` still forces everything back.
+## Sunshine and Moonlight
 
-## Configuration
-
-`~/.config/remoteplay-display/config.ini`
-
-| key | default | meaning |
-| --- | --- | --- |
-| `dummy` | `HDMI-A-2` | connector name of the dummy plug |
-| `mode` | `auto` | `auto`, or a pinned mode like `1920x1080@120` |
-| `min_mode` | `1920x1080` | never pick a host mode smaller than this |
-| `fallback_mode` | `1920x1080@120` | used when no recent client hint is available |
-| `auto` | `true` | switch automatically on session start/end |
-| `inhibit_idle` | `true` | hold an idle/sleep inhibitor during a session |
-| `hdr` | `auto` | drive the dummy in HDR: `auto` follows the Moonlight client's HDR toggle, or `true`/`false` |
-| `scratch_desktop` | `true` | stream on a throwaway virtual desktop so the desktop's own windows, which KWin migrates onto the dummy, stay out of the session |
-| `scratch_desktop_name` | `Streaming` | name given to that virtual desktop |
-| `steam_log` | `~/.steam/steam/logs/streaming_log.txt` | where to read the client capture hint |
-| `capture_hint_max_age` | `120` | seconds before a capture hint is considered stale |
-| `settle_timeout` | `10.0` | seconds to wait for KWin to apply a layout |
-
-## Dummy EDID
-
-A dummy plug only offers the modes its EDID advertises, and those are chosen for looking like a generic monitor — not for feeding a Steam Deck at 90 Hz or an Apple TV at 4K60 RGB. Since nothing is actually receiving the signal, the EDID can simply be replaced with one that advertises the modes you need.
-
-`dummy-edid` builds that EDID. `show` prints the timings and pipes the result through `edid-decode`:
-
-```sh
-./dummy-edid show
-sudo ./install-edid.sh HDMI-A-2
-```
-
-The default timing set targets streaming clients rather than desktops:
-
-| mode | clock | for |
-| --- | --- | --- |
-| 1920x1200@90 | 300.5 MHz | 16:10 handheld, preferred mode |
-| 1280x800@90 | 131.3 MHz | Steam Deck, pixel-exact |
-| 2560x1600@90 | 539.0 MHz | Steam Deck, supersampled |
-| 3840x2160@60 | 533.0 MHz | 4K TV, RGB rather than YCbCr 4:2:0 |
-| 2560x1440@120 | 497.3 MHz | high refresh tablet |
-| 1920x1080@120 / @90 | 285.3 / 269.0 MHz | general |
-
-Edit `TIMINGS` to change the set — entries are `cvt` modeline output. Note that CVT reduced blanking only supports refresh rates that are multiples of 60, so 90 Hz modes use plain CVT and cost more pixel clock.
-
-`install-edid.sh` writes the blob to `/lib/firmware/edid/`, installs `dummy-edid` to `/usr/local/bin`, and enables `remoteplay-dummy-edid@<connector>.service`, which applies it **before `display-manager.service`**. That ordering is the point: the override is a `debugfs` write, and doing it while a compositor is running looks like a hotplug, which makes KWin re-lay-out every output. Applying it before the session starts avoids that entirely.
-
-To try one without rebooting, `sudo ./dummy-edid install` writes it live and forces the hotplug — expect your outputs to be rearranged. `sudo ./dummy-edid clear` reverts, as does a reboot; the override is never persistent on its own.
-
-Verify the kernel took it with `modetest -M nvidia-drm -c` (or your driver's name) rather than `kscreen-doctor`, which reports the compositor's cached list.
-
-### DisplayPort dummies are bandwidth-limited
-
-An HDMI dummy is effectively a bare EEPROM: nothing receives the signal, so an overridden EDID can advertise whatever the TMDS clock allows and the driver will scan it out. A **DisplayPort** dummy is not that. The driver still link-trains against the plug's DPCD and then validates every mode against the rate it trained at, so a cheap plug silently discards the entire timing set and leaves you on the 640x480 fallback no matter what the EDID says.
-
-Measure the ceiling instead of guessing — build an EDID containing a ladder of one resolution at rising refresh rates, install it, and see which survive:
-
-```sh
-sudo ./dummy-edid install --connector DP-3 --source ladder.edid
-modetest -M nvidia-drm -c
-```
-
-Then pass the result to the builder. `build-dummy-modes.py --max-clock MHZ` picks one of three timing sets by where the ceiling falls — full above `MIDBW_MHZ`, derated above `LOWBW_MHZ`, heavily derated below it — and `install-edid.sh` takes it as a second argument:
-
-```sh
-sudo ./install-edid.sh DP-3 340
-```
-
-Every derated set keeps the exact-cadence property Sunshine needs, and only lists refresh rates a Moonlight client actually asks for; the sets differ in how high they can reach. Drop the argument once the plug can carry the full table.
-
-Two plugs measured so far, both on DP-3 of an RTX PRO 6000: the first topped out near **160 MHz**, which collapsed the full table to the 640x480 fallback; its replacement carries **340 MHz** — 1920x1200@120 and 1920x1080@120 pass, 1920x1080@150 and above do not. Neither comes close to the 600 MHz an HDMI dummy allows, so re-measure every plug rather than trusting its marketing.
-
-## Sunshine / Moonlight
-
-Sunshine sessions never create Steam's null sink, so the daemon cannot see them. Sunshine announces them instead — add this to `~/.config/sunshine/sunshine.conf`:
+Add this to `~/.config/sunshine/sunshine.conf`, with your own home directory, and restart Sunshine:
 
 ```
 global_prep_cmd = [{"do":"/home/you/.local/bin/remoteplay-display on --owner sunshine --best-effort","undo":"/home/you/.local/bin/remoteplay-display off --owner sunshine"}]
-output_name = 0
 ```
 
-`do` runs before capture starts and `undo` after it stops, and Sunshine exports `SUNSHINE_CLIENT_WIDTH`, `SUNSHINE_CLIENT_HEIGHT` and `SUNSHINE_CLIENT_FPS` to both — which is exactly the hint the mode scorer wants, so Moonlight clients get per-client modes with no extra configuration.
+Sunshine passes the client's resolution, frame rate and HDR setting along, so each Moonlight device gets its own mode. Leave `output_name` unset: the dummy is the only display by the time capture starts.
 
-Every switch is verified before the session starts: the dummy has to report the chosen mode as the only enabled output within a few seconds, or the next-best mode is tried, up to three layouts. A client that asks for HDR (`SUNSHINE_CLIENT_HDR`) gets the HDR variant of each mode first. If none lights, the saved layout comes straight back and `--best-effort` lets the session stream the desktop as it is, instead of leaving every monitor frozen on a layout KWin rejected.
+If you disconnect without quitting the game, the desktop comes back, and resuming from Moonlight switches to the dummy again. If the dummy will not light, `--best-effort` lets the session stream your normal desktop instead of failing.
 
-The daemon also watches Sunshine's own null sink (`sink-sunshine-*`), which lives exactly as long as a session. Sunshine runs undo commands one after another and waits on each, so an app undo that never exits would otherwise strand the desktop on the dummy; once that sink has come and gone, the daemon restores the layout itself. Keep app undo commands non-blocking all the same, for example `sh -c "pgrep -x steam >/dev/null && setsid -f steam steam://close/bigpicture; exit 0"` rather than a bare `steam steam://close/bigpicture`, which starts a Steam that never returns when Steam is not already running.
+Two helpers for Sunshine's app list and Steam's launch options:
 
-`output_name = 0` matters: with KMS capture Sunshine addresses displays by index among the *enabled* outputs, and once `do` has run the dummy is the only one left. `doctor` warns if it is set to anything else.
+- `steam-app-launch 2322010` starts a Steam game and waits until it exits, so quitting the game ends the session. It also helps with games that only listen to the first controller they see, such as God of War Ragnarök, because Sunshine's controller exists before the game starts.
+- `rpd-stream-x11 %command%` runs a native Wayland game under XWayland during a Sunshine session only. Without it Steam cannot see that the game has focus, so the controller opens the Steam overlay but cannot move in it. Use the full path in launch options.
 
-### Steam games as Sunshine apps
-
-`steam-app-launch <appid>` starts a Steam game and blocks until it exits, so Sunshine ends the session when you quit rather than stranding it on the desktop:
-
-```json
-{
-    "name": "God of War Ragnarök",
-    "cmd": "steam-app-launch 2322010",
-    "auto-detach": false,
-    "wait-all": true
-}
-```
-
-It tracks `SteamLaunch AppId=<id>` on the reaper's command line, which is the one handle that survives every Proton launcher indirection.
-
-This is also the workaround for games that bind input to whichever pad is "player one" — Sunshine's virtual gamepad exists before the app command runs, so the game finds a controller at startup. God of War Ragnarök needs exactly that: launching it *from* a Steam Remote Play client starts the game first and connects the controller seconds later, and the game then ignores it for the rest of the session.
-
-### Native Wayland games and the Steam overlay
-
-SDL3, and sdl2-compat on top of it, opens a native Wayland window. Steam cannot see which Wayland window has focus, so over Sunshine it keeps the controller in its Desktop configuration: Guide opens the in-game overlay, but the pad cannot navigate it. Put `rpd-stream-x11` in front of the command to run the game under XWayland only while a Sunshine session holds the dummy:
+Keep an app's own undo commands short-lived. Sunshine runs them one after another, so a bare `steam steam://close/bigpicture` that starts Steam blocks everything after it. This works:
 
 ```
-/home/<user>/.local/bin/rpd-stream-x11 mangohud %command%
+sh -c "pgrep -x steam >/dev/null && setsid -f steam steam://close/bigpicture; exit 0"
 ```
 
-On the desktop the game stays native Wayland and keeps HDR. Steam's PATH has no `~/.local/bin`, so the launch option needs the full path.
+## Commands
 
-## Design notes
+| command | what it does |
+| --- | --- |
+| `remoteplay-display status` | session, owner and display layout |
+| `remoteplay-display on` | switch to the dummy; `--client 1280x800@90` picks the mode for that device |
+| `remoteplay-display off` | bring the desktop back |
+| `remoteplay-display toggle` | whichever of the two applies |
+| `remoteplay-display rescue` | light every monitor, ignoring anything saved |
+| `remoteplay-display doctor` | check the setup and name what is wrong |
 
-**Atomic layout changes.** Every switch is a single `kscreen-doctor` invocation. Mid-transition KWin logs `There are no outputs - creating placeholder screen`; atomicity is the only reason that isn't a visible failure.
+If you are ever left with dark monitors, run `rescue` over SSH. The shell needs `WAYLAND_DISPLAY` set, usually to `wayland-0` or `wayland-1`.
 
-**Mode ids, not mode names.** A dummy plug commonly exposes several distinct modes sharing one name — one tested plug has two different modes both called `1920x1080@60`. Layouts are therefore snapshotted as `(width, height, refresh)` and re-resolved against the live mode list at apply time. This is load-bearing rather than theoretical: KWin renumbers mode ids whenever connectors re-enumerate, so a monitor power-cycle mid-session is enough to invalidate them.
+## Settings
 
-**Verification, not fire-and-forget.** After applying, state is polled every 250ms until the expected outputs are enabled and the dummy's mode size matches, with one retry before failing loudly. Position and priority are deliberately not asserted, because KWin normalizes output geometry and asserting it produces false failures.
+`~/.config/remoteplay-display/config.ini`. Restart the service after a change.
 
-**Idle inhibition.** A detached child holds `org.freedesktop.ScreenSaver.Inhibit` plus a logind `idle:sleep` block for the duration of a session. Gamepad-only input may not reset KWin's idle timer, and a blanked dummy means a black stream with no local display to notice it on.
+| key | default | meaning |
+| --- | --- | --- |
+| `dummy` | `auto` | `auto` finds the plug by the EDID below; `edid:NAME` by its own EDID name; or a connector such as `DP-2` |
+| `mode` | `auto` | `auto`, or one mode to always use, such as `1920x1080@120` |
+| `min_mode` | `1920x1080` | prefer modes at least this large; frame rate and aspect ratio still come first |
+| `fallback_mode` | `1920x1080@120` | used when the client's screen is unknown |
+| `hdr` | `auto` | `auto` follows Moonlight's HDR switch, or `true` / `false` |
+| `auto` | `true` | react to Steam Remote Play sessions |
+| `inhibit_idle` | `true` | keep the computer awake during a session |
+| `scratch_desktop` | `true` | stream on an empty virtual desktop, so your own windows stay out of the picture |
+| `scratch_desktop_name` | `Streaming` | what that desktop is called |
+| `steam_log` | `~/.steam/steam/logs/streaming_log.txt` | where Steam writes the client's screen size |
+| `capture_hint_max_age` | `120` | seconds before that size is considered old |
+| `settle_timeout` | `10.0` | seconds to wait for KWin to apply a layout |
 
-**Crash recovery.** State is flock'd JSON. A `SIGKILL` leaves it stale; the next start reconciles "marked active, owned by the daemon, but no session sink" and restores. Restore skips outputs that are no longer connected, and if nothing in the snapshot is connected it keeps the dummy enabled rather than leaving KWin with zero outputs.
+Connector names follow the order displays come up in, so a reboot or a new cable can give the plug's name to a real monitor. That is why the first two forms of `dummy` are better than the third.
 
-**Idle cost.** No subprocesses. The watch loop sleeps until either a debounced sink event or a 5s safety tick.
+## Dummy EDID
+
+A dummy plug offers whatever modes its EDID lists, and those imitate a generic monitor. Nothing receives the picture, so the EDID can be replaced with one that lists what your devices need:
+
+```sh
+sudo ./install-edid.sh DP-2        # the plug's connector, from `doctor`
+```
+
+The plug is remembered by its own EDID. At every boot, before the desktop starts, a system service finds the port it is on and applies the new one there, so it does not land on a real monitor. Reboot once to start using it.
+
+If you set `drm.edid_firmware=` on the kernel command line for this, remove it. It names a port, not a plug.
+
+### How much the plug can carry
+
+An HDMI plug takes modes up to 600 MHz of pixel clock. A DisplayPort plug negotiates a link, and every mode above that link's speed is dropped without a message, which can leave only 640x480. My two DisplayPort plugs carry 160 MHz and 340 MHz, and neither matched its packaging.
+
+Pass the limit as the second argument and the mode list is chosen to fit:
+
+| limit | modes |
+| --- | --- |
+| above 340, or not given | 2400x1500@144, 2560x1600@120, 3840x2160@60, 2560x1440@120, 1920x1200@144, 1920x1200@89, 1920x1080@120 |
+| 161 to 340 | 1920x1200@90, 2316x1512@60, 1920x1200@120, 1280x800@90, 1280x800@120 |
+| 160 | 1920x1200@60, 1920x1080@60, 2560x1600@30, 2560x1440@30, 1680x1050@75, 1280x800@120, 1280x720@120 |
+
+If the limit is lower than a listed mode needs, the script says so and changes nothing. You can also choose up to seven modes yourself:
+
+```sh
+sudo ./install-edid.sh DP-2 340 --mode 1920x1080@120 --mode 1280x800@90
+```
+
+To measure the limit, install a ladder of one resolution at rising rates and see how far it gets. This rearranges your displays while it runs:
+
+```sh
+./dummy-edid show --ladder 1920x1080:60-165
+./dummy-edid write --ladder 1920x1080:60-165 --out ladder.edid
+sudo ./dummy-edid install --connector DP-2 --source ladder.edid
+sudo ./dummy-edid clear --connector DP-2
+```
+
+`install` prints the modes that survived. If five of the seven 1920x1080 lines are left, the clock `show` gives for the fifth one is your limit.
+
+### Exact refresh rates
+
+Sunshine samples the display on its own timer, so a mode that runs at 89.91 Hz drops a frame every 11 seconds in a 90 fps stream. Standard timing formulas produce such rates all the time. Every mode here has blanking chosen so the rate is a whole number once it is encoded.
+
+## How it works
+
+**Noticing a session.** Steam loads a PipeWire sink called `steam-streaming-playback` for exactly as long as it streams. The service waits for that, and reads the client's screen size from Steam's log. At idle it does one check a minute. Sunshine calls the tool itself.
+
+**Choosing a mode.** In order: can it feed the client's frame rate, how close is the aspect ratio, does the refresh rate divide evenly by the frame rate, is it at least `min_mode`, does it cover the client's resolution, how close is the pixel count, and last the highest refresh rate. Frame rate comes before resolution because you notice 60 against 90 fps at once, and scaling 1200p down to 800p hardly at all.
+
+**Switching.** The whole layout changes in one step, and then the tool checks that the dummy really is the only display and runs the size and rate it was asked for. If not, it tries the next best mode, three at most, and then gives the desktop back.
+
+**Restoring.** The saved layout is kept until the desktop is confirmed back. If the monitors are switched off or KWin does not answer, the service tries again when a monitor returns and every 30 seconds. Monitors are matched by EDID, so a moved cable does not mix them up. After a crash or power cut, the next login restores the desktop.
+
+**During a session.** If a monitor loses and regains its link and KWin turns it on, it goes dark again. A monitor you turn on yourself is left alone.
+
+**Several users of the dummy.** Each session has an owner: `auto` for Steam, `sunshine`, or `manual`. `off --owner NAME` only ends that owner's session. A plain `off` ends any.
+
+## gamescope
+
+A Steam launch option is fixed, but the display is not. `rpd-gamescope` replaces `gamescope` and fills in the size, refresh rate and HDR flag of the display that is live when the game starts:
+
+```
+MANGOHUD_CONFIG=full /home/you/.local/bin/rpd-gamescope --mangoapp -- %command%
+```
+
+`RPD_NO_HDR=1` keeps one game in SDR. `./retarget-launch-options` shows which of your existing launch options would change, and `--apply` changes them while Steam is closed.
 
 ## Known limits
 
-**Do not add `-pipewire` to Steam's launch options on KDE Wayland**, even though Steam's own log suggests it. [steam-for-linux#13348](https://github.com/ValveSoftware/steam-for-linux/issues/13348) reports stale frames being injected into the stream via the PipeWire capture path on Plasma 6.7. Without it Steam captures games through its Vulkan layer, which is unaffected by any of this.
+- **Steam cannot capture the desktop on KDE Wayland, only games.** Connecting to browse your library gives a black screen. Use Sunshine for that.
+- **Leave `-pipewire` out of Steam's launch options.** On Plasma it [puts old frames into the stream](https://github.com/ValveSoftware/steam-for-linux/issues/13348).
+- **Some emulators cannot be captured by Steam** and fail with `k_ECaptureFailedReasonPipewireRequired`. Use Sunshine.
+- **A game with a saved resolution keeps it.** If the stream shows a zoomed-in corner, set the game's own resolution to the dummy's while you are streaming.
+- **Virtual pointers can look like gamepads.** If a menu scrolls but nothing can be selected, install `99-rpd-not-joysticks.rules`; the commands are in the file.
 
-**Games Steam's Vulkan capture layer doesn't attach to** — typically emulators added as non-Steam shortcuts — fail with `k_ECaptureFailedReasonPipewireRequired` and stream nothing. That is a capture problem, not a display problem, and this tool does not address it.
+## Tests
 
-**Dummy plugs lie about 4K.** Many advertise 4K60 but only offer it as YCbCr 4:2:0, with RGB capped at 4K30 by a 297 MHz TMDS limit. Linux does not expose 4:2:0-only modes, so the driver never offers 4K60. Check `doctor` for what your plug actually exposes — and if it comes up short, [replace its EDID](#dummy-edid) rather than the plug.
+```sh
+python3 -m pytest tests
+```
 
-**Games with a saved render resolution do not follow the dummy.** A game that stored `3840x2160` from your desktop keeps rendering a 4K swapchain when the host switches to the dummy, and the capture layer grabs that oversized surface — so the stream shows a zoomed crop rather than the game. Switching between borderless and exclusive fullscreen does not help when the game exposes its own resolution setting, because that setting applies to both. Fix it in the game, while a session is running so the dummy's modes are the ones being offered, by setting the resolution to whatever `status` reports for the dummy. `min_mode` bounds how bad the mismatch can get, which is why it defaults to 1080p instead of letting the scorer pick a pixel-exact 1280x800.
+Most tests run against a simulated desktop. `tests/test_kwin.py` starts a real KWin with three virtual displays that you never see, and runs whole sessions on it.
 
-**Steam cannot capture the desktop on KDE Wayland**, only games — its Vulkan layer attaches to a game, and everything else streams as `Desktop Black Frame`. So "connect to the host and browse the library" is a black screen there, and anything that needs a session running *before* a game launches has to go through Sunshine, which captures via KMS.
+## License
+
+[GPL-3.0](LICENSE)
