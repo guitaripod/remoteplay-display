@@ -1,6 +1,9 @@
 """Switching to the dummy and getting the desktop back, against the simulated KWin."""
 
 import json
+import subprocess
+import sys
+import time
 from argparse import Namespace
 
 import pytest
@@ -195,6 +198,19 @@ def test_a_reused_pid_is_never_killed(rpd, monkeypatch, tmp_path):
     monkeypatch.setattr(rpd.os, "kill", lambda *a: killed.append(a))
     rpd.stop_inhibitor(77)
     assert killed == []
+
+
+def test_an_inhibitor_that_ignores_sigterm_is_still_stopped(rpd, monkeypatch):
+    monkeypatch.setattr(rpd, "time", time)
+    monkeypatch.setattr(rpd, "INHIBITOR_EXIT_SECONDS", 0.2)
+    script = ("import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+              "print(1, flush=True); time.sleep(60)")
+    child = subprocess.Popen([sys.executable, "-c", script, "_inhibit"], stdout=subprocess.PIPE)
+    child.stdout.readline()
+    rpd.stop_inhibitor(child.pid)
+    child.stdout.close()
+    assert not (rpd.PROC_ROOT / str(child.pid)).exists()
+    child.returncode = 0
 
 
 def test_state_from_the_previous_version_still_restores(rpd, desktop, cfg):

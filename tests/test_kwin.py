@@ -3,7 +3,6 @@
 import json
 import os
 import shutil
-import signal
 import subprocess
 import tempfile
 import time
@@ -154,10 +153,8 @@ def test_the_daemon_follows_a_steam_session(session, tmp_path):
             time.sleep(0.2)
 
     before = session.layout()
-    daemon = subprocess.Popen(
-        [str(REPO / "remoteplay-display"), "watch"], stderr=subprocess.DEVNULL,
-        env={**session.env, "PATH": f"{pactl.parent}:{os.environ['PATH']}"},
-        preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_SETMASK, []))
+    daemon = subprocess.Popen([str(REPO / "remoteplay-display"), "watch"], stderr=subprocess.DEVNULL,
+                              env={**session.env, "PATH": f"{pactl.parent}:{os.environ['PATH']}"})
     try:
         time.sleep(1.5)
         set_sinks("5\tsteam-streaming-playback\tPipeWire\n")

@@ -30,6 +30,7 @@ SESSION_TICK = 5.0
 IDLE_TICK = 60.0
 RESTORE_RETRY_SECONDS = 30.0
 REFRESH_TOLERANCE = 0.05
+INHIBITOR_EXIT_SECONDS = 2.0
 SYNTHETIC_EDID_NAME = "RPD Dummy"
 TRUTHY = {"1", "true", "yes", "on"}
 
@@ -520,11 +521,21 @@ def stop_inhibitor(pid: int | None) -> None:
         return
     try:
         os.kill(pid, signal.SIGTERM)
+        deadline = time.monotonic() + INHIBITOR_EXIT_SECONDS
+        while _is_inhibitor(pid) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        if _is_inhibitor(pid):
+            os.kill(pid, signal.SIGKILL)
         os.waitpid(pid, 0)
     except (ProcessLookupError, ChildProcessError):
         pass
     except OSError as exc:
         log(f"could not stop idle inhibitor {pid}: {exc}")
+
+
+def accept_stop_signals() -> None:
+    """Undo a signal mask inherited from the launcher, which would make SIGTERM do nothing."""
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM, signal.SIGINT})
 
 
 KWIN_VD = ("org.kde.KWin", "/VirtualDesktopManager", "org.kde.KWin.VirtualDesktopManager")
@@ -1187,6 +1198,7 @@ def sunshine_integration_status(dummy: str | None) -> str:
 
 
 def cmd_inhibit(_cfg, _args) -> int:
+    accept_stop_signals()
     holds = []
     try:
         import dbus
@@ -1234,6 +1246,7 @@ def cmd_watch(cfg, _args) -> int:
 
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
+    accept_stop_signals()
 
     try:
         _drop_state_from_another_boot(cfg)
