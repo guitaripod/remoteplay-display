@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""Route remote play sessions to a dummy HDMI output on KDE Plasma Wayland."""
+"""Route game streaming sessions to a dummy plug on KDE Plasma Wayland."""
 
 from __future__ import annotations
 
 import argparse
 import configparser
 import fcntl
+import hashlib
 import json
 import os
 import re
 import selectors
+import shutil
 import signal
 import subprocess
 import sys
@@ -24,8 +26,15 @@ SUNSHINE_SINK_PREFIX = "sink-sunshine"
 MAX_SWITCH_ATTEMPTS = 3
 ATTEMPT_SETTLE_SECONDS = 4.0
 EVENT_DEBOUNCE = 0.4
-RECONCILE_INTERVAL = 5.0
-MAX_SELECT_WAIT = 2.0
+SESSION_TICK = 5.0
+IDLE_TICK = 60.0
+RESTORE_RETRY_SECONDS = 30.0
+REFRESH_TOLERANCE = 0.05
+SYNTHETIC_EDID_NAME = "RPD Dummy"
+TRUTHY = {"1", "true", "yes", "on"}
+
+DRM_ROOT = Path("/sys/class/drm")
+PROC_ROOT = Path("/proc")
 
 CONFIG_HOME = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
 STATE_HOME = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
@@ -37,7 +46,7 @@ LOG_PATH = STATE_DIR / f"{APP}.log"
 LOG_MAX_BYTES = 2 * 1024 * 1024
 
 DEFAULTS = {
-    "dummy": "HDMI-A-2",
+    "dummy": "auto",
     "mode": "auto",
     "min_mode": "1920x1080",
     "fallback_mode": "1920x1080@120",
@@ -129,24 +138,30 @@ class KScreenError(RuntimeError):
     pass
 
 
+def run_tool(*args: str, timeout: float = 10) -> subprocess.CompletedProcess:
+    """Run a desktop tool in the C locale; its output is parsed, so it must not be translated."""
+    return subprocess.run(list(args), capture_output=True, text=True, timeout=timeout,
+                          env={**os.environ, "LC_ALL": "C.UTF-8"})
+
+
 def read_outputs(retries: int = 3) -> dict[str, Output]:
     last_error = ""
     for attempt in range(retries):
-        result = subprocess.run(
-            ["kscreen-doctor", "--json"], capture_output=True, text=True, timeout=20
-        )
-        if result.returncode == 0:
-            try:
-                payload = json.loads(result.stdout)
-            except json.JSONDecodeError as exc:
-                last_error = f"malformed JSON: {exc}"
-            else:
-                return {o.name: o for o in (_parse_output(raw) for raw in payload["outputs"])}
+        try:
+            result = run_tool("kscreen-doctor", "--json")
+        except (OSError, subprocess.SubprocessError) as exc:
+            last_error = str(exc)
         else:
-            detail = (result.stderr or result.stdout).strip()
-            last_error = detail or (
-                f"exit {result.returncode}, no output (is WAYLAND_DISPLAY set for this shell?)"
-            )
+            if result.returncode == 0:
+                try:
+                    payload = json.loads(result.stdout)
+                    return {o.name: o for o in map(_parse_output, payload["outputs"])}
+                except (ValueError, KeyError) as exc:
+                    last_error = f"malformed JSON: {exc!r}"
+            else:
+                last_error = (result.stderr or result.stdout).strip() or (
+                    f"exit {result.returncode}, no output "
+                    "(is WAYLAND_DISPLAY set for this shell?)")
         if attempt + 1 < retries:
             time.sleep(0.4)
     raise KScreenError(f"kscreen-doctor --json failed: {last_error}")
@@ -205,11 +220,71 @@ def apply_targets(targets: list[Target]) -> None:
     if not args:
         return
     log(f"kscreen-doctor {' '.join(args)}")
-    result = subprocess.run(
-        ["kscreen-doctor", *args], capture_output=True, text=True, timeout=30
-    )
+    try:
+        result = run_tool("kscreen-doctor", *args, timeout=30)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise KScreenError(str(exc)) from exc
     if result.returncode != 0:
         raise KScreenError((result.stderr or result.stdout).strip())
+
+
+def connector_edid(connector: str) -> bytes:
+    for port in sorted(DRM_ROOT.glob(f"card*-{connector}")):
+        try:
+            return (port / "edid").read_bytes()
+        except OSError:
+            continue
+    return b""
+
+
+def edid_product_name(connector: str) -> str | None:
+    """Pull the display product name descriptor out of the connector's raw EDID."""
+    data = connector_edid(connector)
+    for offset in range(54, 126, 18):
+        block = data[offset:offset + 18]
+        if len(block) == 18 and block[:4] == b"\x00\x00\x00\xfc":
+            return block[5:].split(b"\n")[0].decode("ascii", "replace").strip()
+    return None
+
+
+def edid_digest(connector: str) -> str | None:
+    data = connector_edid(connector)
+    return hashlib.sha256(data).hexdigest() if data else None
+
+
+def connected_connectors() -> frozenset[str]:
+    """Which connectors have a display, read from sysfs so a watcher can poll it for free."""
+    found = set()
+    for port in DRM_ROOT.glob("card*-*"):
+        try:
+            if (port / "status").read_text().strip() == "connected":
+                found.add(port.name.split("-", 1)[1])
+        except OSError:
+            continue
+    return frozenset(found)
+
+
+def find_dummy(cfg, outputs: dict[str, Output]) -> Output:
+    """The dummy plug's output: a connector name, `edid:NAME`, or `auto` for the synthetic EDID.
+
+    Connector names follow the order links come up in, so they can move to another display
+    across a reboot. The EDID name does not, and picking the wrong one turns off the plug and
+    streams to a real monitor, so an ambiguous match is refused rather than guessed.
+    """
+    spec = cfg["dummy"].strip()
+    if spec != "auto" and not spec.startswith("edid:"):
+        output = outputs.get(spec)
+        if output is None or not output.connected:
+            raise KScreenError(f"dummy output {spec!r} is not connected")
+        return output
+    wanted = SYNTHETIC_EDID_NAME if spec == "auto" else spec.removeprefix("edid:").strip()
+    found = [o for o in outputs.values() if o.connected and edid_product_name(o.name) == wanted]
+    if len(found) != 1:
+        names = ", ".join(f"{o.name} ({edid_product_name(o.name) or 'no EDID name'})"
+                          for o in outputs.values() if o.connected)
+        raise KScreenError(f"{len(found) or 'no'} connected output has the EDID name "
+                           f"{wanted!r}; set `dummy` in {CONFIG_PATH} to one of: {names}")
+    return found[0]
 
 
 def wait_until(predicate, timeout: float) -> dict[str, Output] | None:
@@ -224,6 +299,13 @@ def wait_until(predicate, timeout: float) -> dict[str, Output] | None:
         if time.monotonic() >= deadline:
             return None
         time.sleep(0.25)
+
+
+def boot_id() -> str:
+    try:
+        return (PROC_ROOT / "sys/kernel/random/boot_id").read_text().strip()
+    except OSError:
+        return ""
 
 
 def read_state() -> dict:
@@ -257,20 +339,19 @@ class StateLock:
         return False
 
 
-def sink_names() -> list[str]:
+def sink_names() -> list[str] | None:
+    """Every PipeWire sink, or None when PipeWire cannot be asked.
+
+    The difference matters: an unreachable PipeWire says nothing about the session, and reading
+    it as "no sinks" would pull the desktop back in the middle of a game.
+    """
     try:
-        result = subprocess.run(
-            ["pactl", "list", "short", "sinks"], capture_output=True, text=True, timeout=10
-        )
+        result = run_tool("pactl", "list", "short", "sinks")
     except (OSError, subprocess.SubprocessError):
-        return []
+        return None
     if result.returncode != 0:
-        return []
+        return None
     return [f[1] for f in (line.split("\t") for line in result.stdout.splitlines()) if len(f) > 1]
-
-
-def sink_present(names: list[str] | None = None) -> bool:
-    return STREAM_SINK in (sink_names() if names is None else names)
 
 
 def sunshine_sink_present(names: list[str]) -> bool:
@@ -406,7 +487,7 @@ def choose_dummy_mode(dummy: Output, cfg, hint=None) -> tuple[Mode, str]:
 
 
 def start_inhibitor(cfg) -> int | None:
-    if cfg["inhibit_idle"].strip().lower() not in {"1", "true", "yes", "on"}:
+    if not _enabled(cfg, "inhibit_idle"):
         return None
     try:
         child = subprocess.Popen(
@@ -422,12 +503,25 @@ def start_inhibitor(cfg) -> int | None:
     return child.pid
 
 
+def _is_inhibitor(pid: int) -> bool:
+    """Whether a recorded pid is still this tool's inhibitor and not an unrelated process.
+
+    The pid outlives the process in the state file, across a reboot too, and gets reused.
+    """
+    try:
+        command = (PROC_ROOT / str(pid) / "cmdline").read_bytes().split(b"\0")
+    except OSError:
+        return False
+    return b"_inhibit" in command or f"--who={APP}".encode() in command
+
+
 def stop_inhibitor(pid: int | None) -> None:
-    if not pid:
+    if not pid or not _is_inhibitor(pid):
         return
     try:
         os.kill(pid, signal.SIGTERM)
-    except ProcessLookupError:
+        os.waitpid(pid, 0)
+    except (ProcessLookupError, ChildProcessError):
         pass
     except OSError as exc:
         log(f"could not stop idle inhibitor {pid}: {exc}")
@@ -438,8 +532,9 @@ _UUID = r"[0-9a-fA-F-]{36}"
 
 
 def _busctl(*args: str) -> str:
-    return subprocess.run(["busctl", "--user", *args], check=True, capture_output=True,
-                          text=True).stdout.strip()
+    result = run_tool("busctl", "--user", *args)
+    result.check_returncode()
+    return result.stdout.strip()
 
 
 def _vd_current() -> str:
@@ -452,7 +547,7 @@ def _vd_set_current(desktop_id: str) -> None:
 
 
 def _enabled(cfg, key: str) -> bool:
-    return str(cfg.get(key, "false")).strip().lower() in {"1", "true", "yes", "on"}
+    return str(cfg.get(key, "false")).strip().lower() in TRUTHY
 
 
 def enter_scratch_desktop(cfg) -> tuple[str, str] | None:
@@ -477,7 +572,7 @@ def enter_scratch_desktop(cfg) -> tuple[str, str] | None:
             return None
         scratch = found[-1]
         _vd_set_current(scratch)
-    except (subprocess.CalledProcessError, FileNotFoundError, ValueError, IndexError) as exc:
+    except (subprocess.SubprocessError, OSError, ValueError, IndexError) as exc:
         log(f"could not create a scratch virtual desktop: {exc}")
         return None
     log(f"streaming on scratch virtual desktop {name!r}")
@@ -493,92 +588,125 @@ def leave_scratch_desktop(state: dict) -> None:
         if previous and _vd_current() == scratch:
             _vd_set_current(previous)
         _busctl("call", *KWIN_VD, "removeDesktop", "s", scratch)
-    except (subprocess.CalledProcessError, FileNotFoundError, IndexError) as exc:
+    except (subprocess.SubprocessError, OSError, IndexError) as exc:
         log(f"could not remove the scratch virtual desktop: {exc}")
 
 
-def activate(cfg, owner: str, hint=None) -> bool:
-    with StateLock():
-        state = read_state()
-        if state.get("active"):
-            log(f"already in remote mode (owner={state.get('owner')})")
-            return True
+def activate(cfg, owner: str, hint=None, client_hdr: bool | None = None,
+             reassert: bool = False) -> bool:
+    """Make the dummy the only output, in the mode that best feeds the client.
 
-        outputs = read_outputs()
-        dummy_name = cfg["dummy"].strip()
-        dummy = outputs.get(dummy_name)
-        if dummy is None or not dummy.connected:
-            log(f"dummy output {dummy_name!r} is not connected; refusing to switch")
-            return False
-        if not dummy.modes:
-            log(f"dummy output {dummy_name!r} reports no modes; refusing to switch")
-            return False
+    The desktop snapshot is taken once per session. Activating again for the same owner, for a
+    client with another screen or after a hotplug, changes the mode and keeps that snapshot.
+    `reassert` says the session is known to be live, so a desktop that came back by itself is
+    KWin reacting to a hotplug and not the end of the session.
+    """
+    try:
+        with StateLock():
+            return _activate_locked(cfg, owner, hint, client_hdr, reassert)
+    except KScreenError as exc:
+        log(f"cannot switch to the dummy: {exc}")
+        return False
 
-        snapshot = [
-            {
-                "name": o.name,
-                "enabled": o.enabled,
-                "priority": o.priority,
-                "pos": list(o.pos),
-                "scale": o.scale,
-                "rotation": o.rotation,
-                "mode": _mode_record(o),
-            }
-            for o in outputs.values()
-            if o.connected and o.name != dummy_name
-        ]
-        _repair_snapshot(snapshot)
-        disabled = [o.name for o in outputs.values() if o.name != dummy_name and o.enabled]
-        attempts = _switch_attempts(dummy, cfg, hint)
 
-        write_state({
-            "active": True,
-            "owner": owner,
-            "dummy": dummy_name,
-            "mode": str(attempts[0][0]),
-            "since": datetime.now().isoformat(timespec="seconds"),
-            "snapshot": snapshot,
-            "inhibitor_pid": None,
-        })
-        settle = min(ATTEMPT_SETTLE_SECONDS, float(cfg["settle_timeout"]))
-        lit = None
-        for mode, reason, hdr in attempts:
-            log(f"switching to {dummy_name} @ {mode}{' HDR' if hdr else ''} ({reason}); "
-                f"disabling {disabled or 'nothing'}")
-            targets = [Target(name=dummy_name, enabled=True, mode_id=mode.id, pos=(0, 0),
-                              scale=1.0, rotation=1, priority=1, hdr=hdr)]
-            targets += [Target(name=name, enabled=False) for name in disabled]
-            try:
-                apply_targets(targets)
-            except KScreenError as exc:
-                log(f"kscreen-doctor refused {mode}: {exc}")
-                continue
-            if wait_until(lambda snap, m=mode, h=hdr: _dummy_lit(snap, dummy_name, m, h),
-                          settle):
-                lit = (mode, hdr)
-                break
-            log(f"WARNING: {dummy_name} did not light at {mode}{' HDR' if hdr else ''}")
+def _activate_locked(cfg, owner: str, hint, client_hdr: bool | None, reassert: bool) -> bool:
+    state = read_state()
+    outputs = read_outputs()
+    held = bool(state.get("active"))
+    if held and not reassert and _desktop_is_back(state, outputs):
+        log("the desktop is already back; dropping the old session")
+        _release_session(state)
+        state, held = {}, False
+    if held and not state.get("restore_pending") and state.get("owner") != owner:
+        log(f"already in remote mode (owner={state.get('owner')})")
+        return True
 
-        if lit is None:
-            log(f"ERROR: {dummy_name} would not light at any of {len(attempts)} attempts; "
-                "restoring the desktop so the session streams it as-is")
-            _restore(snapshot, dummy_name, float(cfg["settle_timeout"]))
-            clear_state()
-            return False
+    dummy = find_dummy(cfg, outputs)
+    if not dummy.modes:
+        log(f"dummy output {dummy.name!r} reports no modes; refusing to switch")
+        return False
+    attempts = _switch_attempts(dummy, cfg, hint, _wants_hdr(cfg, client_hdr))
+    if not reassert:
+        state.pop("sunshine_sink_seen", None)
+    settled = (reassert and _only_enabled(outputs, dummy.name)
+               or _dummy_lit(outputs, dummy.name, attempts[0][0], attempts[0][2]))
+    if held and settled and not state.get("restore_pending"):
+        log(f"already in remote mode on {dummy.name} @ {dummy.current_mode}")
+        write_state({**state, "hint": hint, "client_hdr": client_hdr})
+        return True
 
-        state = read_state()
-        state["mode"] = str(lit[0])
-        state["hdr"] = bool(lit[1])
+    snapshot = _merge_snapshot(state.get("snapshot") if held else None, outputs, dummy.name)
+    state = {
+        **(state if held else {}),
+        "active": True,
+        "owner": owner,
+        "boot": boot_id(),
+        "dummy": dummy.name,
+        "mode": str(attempts[0][0]),
+        "since": datetime.now().isoformat(timespec="seconds"),
+        "snapshot": snapshot,
+        "hint": hint,
+        "client_hdr": client_hdr,
+    }
+    state.pop("restore_pending", None)
+    write_state(state)
+
+    lit = _light_dummy(dummy.name, outputs, attempts, float(cfg["settle_timeout"]))
+    if lit is None:
+        log(f"ERROR: {dummy.name} would not light at any of {len(attempts)} attempts; "
+            "restoring the desktop so the session streams it as-is")
+        _finish_session(cfg, state)
+        return False
+
+    state["mode"], state["hdr"] = str(lit[0]), bool(lit[1])
+    if not _is_inhibitor(state.get("inhibitor_pid") or 0):
         state["inhibitor_pid"] = start_inhibitor(cfg)
+    if not state.get("scratch_desktop"):
         desktops = enter_scratch_desktop(cfg)
         if desktops:
             state["previous_desktop"], state["scratch_desktop"] = desktops
-        write_state(state)
-        log(f"remote mode active on {dummy_name} @ {lit[0]}{' HDR' if lit[1] else ''}")
-        return True
+    write_state(state)
+    log(f"remote mode active on {dummy.name} @ {lit[0]}{' HDR' if lit[1] else ''}")
+    return True
 
 
-def _switch_attempts(dummy: Output, cfg, hint) -> list[tuple[Mode, str, bool | None]]:
+def _light_dummy(name: str, outputs: dict[str, Output], attempts,
+                 settle_timeout: float) -> tuple[Mode, bool | None] | None:
+    """Try each layout until KWin reports the dummy lit in it as the only output."""
+    disabled = [o.name for o in outputs.values() if o.name != name and o.enabled]
+    for mode, reason, hdr in attempts:
+        log(f"switching to {name} @ {mode}{' HDR' if hdr else ''} ({reason}); "
+            f"disabling {disabled or 'nothing'}")
+        try:
+            live = read_outputs()[name].match_mode(mode.width, mode.height, mode.refresh) or mode
+            apply_targets([Target(name=name, enabled=True, mode_id=live.id, pos=(0, 0), scale=1.0,
+                                  rotation=1, priority=1, hdr=hdr),
+                           *(Target(name=other, enabled=False) for other in disabled)])
+        except (KScreenError, KeyError) as exc:
+            log(f"kscreen-doctor refused {mode}: {exc}")
+            continue
+        if wait_until(lambda snap, m=mode, h=hdr: _dummy_lit(snap, name, m, h),
+                      min(ATTEMPT_SETTLE_SECONDS, settle_timeout)):
+            return mode, hdr
+        log(f"WARNING: {name} did not light at {mode}{' HDR' if hdr else ''}")
+    return _usable_as_is(name)
+
+
+def _usable_as_is(name: str) -> tuple[Mode, bool | None] | None:
+    """Accept a lone dummy running some other mode than asked for; it still beats no stream."""
+    try:
+        outputs = read_outputs()
+    except KScreenError:
+        return None
+    output = outputs.get(name)
+    if output is None or output.current_mode is None or not _only_enabled(outputs, name):
+        return None
+    log(f"WARNING: {name} settled on {output.current_mode}; streaming in that")
+    return output.current_mode, output.hdr_enabled if output.hdr_capable else None
+
+
+def _switch_attempts(dummy: Output, cfg, hint,
+                     wants_hdr: bool) -> list[tuple[Mode, str, bool | None]]:
     """The (mode, reason, hdr) layouts to try in order, HDR before SDR when the client wants it.
 
     A rejected modeset leaves KWin rendering nothing until a later configuration succeeds,
@@ -586,7 +714,7 @@ def _switch_attempts(dummy: Output, cfg, hint) -> list[tuple[Mode, str, bool | N
     """
     if not dummy.hdr_capable:
         hdr_choices: list[bool | None] = [None]
-    elif _wants_hdr(cfg):
+    elif wants_hdr:
         hdr_choices = [True, False]
     else:
         hdr_choices = [False]
@@ -601,17 +729,43 @@ def _dummy_lit(snapshot: dict[str, Output], name: str, mode: Mode, hdr: bool | N
             and (hdr is None or output.hdr_enabled == hdr))
 
 
-def _wants_hdr(cfg) -> bool:
+def client_wants_hdr() -> bool:
+    """The client's HDR toggle, which Sunshine exports to its prep commands."""
+    return os.environ.get("SUNSHINE_CLIENT_HDR", "").strip().lower() in TRUTHY
+
+
+def _wants_hdr(cfg, client_hdr: bool | None = None) -> bool:
     """Whether the dummy should be driven in HDR.
 
     Both ends have to agree: capturing an HDR output while the client asks for SDR
-    forces a tone-map that looks worse than either mode on its own. `auto` follows the
-    client's HDR toggle, which Sunshine exports as SUNSHINE_CLIENT_HDR.
+    forces a tone-map that looks worse than either mode on its own.
     """
-    value = str(cfg.get("hdr", "auto")).strip().lower()
-    if value == "auto":
-        return os.environ.get("SUNSHINE_CLIENT_HDR", "").strip().lower() in {"1", "true"}
-    return value in {"1", "true", "yes", "on"}
+    if str(cfg.get("hdr", "auto")).strip().lower() == "auto":
+        return client_wants_hdr() if client_hdr is None else client_hdr
+    return _enabled(cfg, "hdr")
+
+
+def _merge_snapshot(saved: list[dict] | None, outputs: dict[str, Output],
+                    dummy_name: str) -> list[dict]:
+    """The desktop layout to go back to, plus any monitor that turned up during the session."""
+    snapshot = list(saved or [])
+    known = {e["name"] for e in snapshot} | {e["edid"] for e in snapshot if e.get("edid")}
+    for output in outputs.values():
+        digest = edid_digest(output.name)
+        if not output.connected or output.name == dummy_name or known & {output.name, digest}:
+            continue
+        snapshot.append({
+            "name": output.name,
+            "edid": digest,
+            "enabled": output.enabled,
+            "priority": output.priority,
+            "pos": list(output.pos),
+            "scale": output.scale,
+            "rotation": output.rotation,
+            "mode": _mode_record(output),
+        })
+    _repair_snapshot(snapshot)
+    return snapshot
 
 
 def _repair_snapshot(snapshot: list[dict]) -> None:
@@ -642,98 +796,149 @@ def _only_enabled(snapshot: dict[str, Output], name: str) -> bool:
 
 
 def _mode_matches(output: Output | None, mode: Mode) -> bool:
-    if output is None:
-        return False
-    current = output.current_mode
-    return bool(current and current.width == mode.width and current.height == mode.height)
+    current = output.current_mode if output else None
+    return bool(current and (current.width, current.height) == (mode.width, mode.height)
+                and abs(current.refresh - mode.refresh) <= REFRESH_TOLERANCE)
 
 
-def deactivate(cfg, force: bool = False, owner: str | None = None) -> bool:
+def _desktop_is_back(state: dict, outputs: dict[str, Output]) -> bool:
+    """Whether someone already undid the session: a real monitor is on and the dummy is off."""
+    enabled = {o.name for o in outputs.values() if o.enabled}
+    return bool(enabled) and state.get("dummy") not in enabled
+
+
+def deactivate(cfg, force: bool = False, owner: str | None = None, pause: bool = False) -> bool:
+    """Put the desktop back. With `pause`, remember the client so the session can resume."""
     with StateLock():
         state = read_state()
         if not state.get("active"):
-            if force:
+            paused = state.get("paused")
+            if paused and owner in (None, paused.get("owner")):
+                clear_state()
+            elif force:
                 log("no saved remote-mode state; nothing to restore")
             return True
         if owner is not None and state.get("owner") != owner:
             log(f"layout is owned by {state.get('owner')!r}, not {owner!r}; leaving it alone")
             return True
-        stop_inhibitor(state.get("inhibitor_pid"))
-        leave_scratch_desktop(state)
-        ok = _restore(state.get("snapshot") or [], state.get("dummy", ""),
-                      float(cfg["settle_timeout"]))
-        clear_state()
-        log("desktop layout restored" if ok else "desktop layout restore incomplete")
+        paused = {k: state.get(k) for k in ("owner", "hint", "client_hdr", "boot")}
+        ok = _finish_session(cfg, state)
+        if ok and pause:
+            write_state({"active": False, "paused": paused})
         return ok
 
 
+def _release_session(state: dict) -> None:
+    """Stop everything a session holds besides the display layout."""
+    stop_inhibitor(state.pop("inhibitor_pid", None))
+    leave_scratch_desktop(state)
+    state.pop("scratch_desktop", None)
+    state.pop("previous_desktop", None)
+
+
+def _finish_session(cfg, state: dict) -> bool:
+    """Release the session and restore the desktop, keeping the snapshot until that worked."""
+    _release_session(state)
+    if _restore(state.get("snapshot") or [], state.get("dummy", ""),
+                float(cfg["settle_timeout"])):
+        clear_state()
+        log("desktop layout restored")
+        return True
+    write_state({**state, "restore_pending": True})
+    log("desktop layout not restored yet; keeping the saved layout to try again")
+    return False
+
+
 def _restore(snapshot: list[dict], dummy_name: str, settle_timeout: float) -> bool:
+    for attempt in range(2):
+        try:
+            outputs = read_outputs()
+            targets = _restore_targets(snapshot, dummy_name, outputs)
+            if not targets:
+                return not snapshot
+            apply_targets(targets)
+        except KScreenError as exc:
+            log(f"restore failed: {exc}")
+            return False
+        expected = {t.name for t in targets if t.enabled}
+        settled = wait_until(lambda snap: _enabled_set_is(snap, expected, dummy_name)
+                             and _modes_applied(snap, outputs, targets), settle_timeout / 2)
+        if settled:
+            return True
+        log(f"WARNING: the desktop did not settle as expected{'; retrying' if not attempt else ''}")
     try:
-        outputs = read_outputs()
-    except KScreenError as exc:
-        log(f"cannot read outputs while restoring: {exc}")
+        return _enabled_set_is(read_outputs(), expected, dummy_name)
+    except KScreenError:
         return False
 
+
+def _restore_targets(snapshot: list[dict], dummy_name: str,
+                     outputs: dict[str, Output]) -> list[Target]:
+    """Resolve the saved layout against the outputs connected now, or nothing if none are."""
     targets: list[Target] = []
     for entry in snapshot:
-        if entry["name"] == dummy_name:
-            continue
-        output = outputs.get(entry["name"])
-        if output is None or not output.connected:
+        output = _snapshot_output(entry, outputs)
+        if output is None or output.name == dummy_name:
             log(f"skipping {entry['name']}: no longer connected")
             continue
         if not entry["enabled"]:
-            targets.append(Target(name=entry["name"], enabled=False))
+            targets.append(Target(name=output.name, enabled=False))
             continue
-        mode_id = None
         record = entry.get("mode")
-        if record:
-            mode = output.match_mode(record["width"], record["height"], record["refresh"])
-            mode_id = mode.id if mode else None
-            if mode_id is None:
-                log(f"{entry['name']}: saved mode {record['width']}x{record['height']} "
-                    f"unavailable, leaving current mode")
+        mode = output.match_mode(**record) if record else None
+        if record and mode is None:
+            log(f"{output.name}: saved mode {record['width']}x{record['height']} "
+                f"unavailable, leaving current mode")
         targets.append(Target(
-            name=entry["name"],
+            name=output.name,
             enabled=True,
-            mode_id=mode_id,
+            mode_id=mode.id if mode else None,
             pos=tuple(entry["pos"]),
             scale=entry.get("scale"),
             rotation=entry.get("rotation"),
             priority=entry.get("priority"),
         ))
-
     if not any(t.enabled for t in targets):
-        log("WARNING: no saved output is connected; keeping the dummy enabled")
-        if dummy_name in outputs:
-            targets.append(Target(name=dummy_name, enabled=True))
-    elif dummy_name in outputs:
+        log("no saved monitor is connected; leaving the dummy on until one is")
+        return []
+    if dummy_name in outputs:
         targets.insert(0, Target(name=dummy_name, enabled=False))
+    return targets
 
-    if not targets:
-        return True
-    try:
-        apply_targets(targets)
-    except KScreenError as exc:
-        log(f"restore failed: {exc}")
-        return False
 
-    expected = {t.name for t in targets if t.enabled}
-    settled = wait_until(
-        lambda snap: expected <= {o.name for o in snap.values() if o.enabled}
-        and dummy_name not in {o.name for o in snap.values() if o.enabled} - expected,
-        settle_timeout,
-    )
-    if settled is None:
-        log(f"WARNING: {dummy_name} did not settle as expected after restore")
-    return settled is not None
+def _snapshot_output(entry: dict, outputs: dict[str, Output]) -> Output | None:
+    """The saved monitor, found by its EDID first because connector names can move."""
+    connected = [o for o in outputs.values() if o.connected]
+    digest = entry.get("edid")
+    same = [o for o in connected if digest and edid_digest(o.name) == digest]
+    if len(same) == 1:
+        return same[0]
+    return next((o for o in same or connected if o.name == entry["name"]), None)
+
+
+def _enabled_set_is(snapshot: dict[str, Output], expected: set[str], dummy_name: str) -> bool:
+    enabled = {o.name for o in snapshot.values() if o.enabled}
+    return expected <= enabled and dummy_name not in enabled
+
+
+def _modes_applied(snapshot: dict[str, Output], before: dict[str, Output],
+                   targets: list[Target]) -> bool:
+    """Whether every restored output runs the mode it was given.
+
+    KWin renumbers mode ids as outputs come and go, so the id is resolved in the listing it was
+    taken from and compared by size and rate.
+    """
+    for target in targets:
+        wanted = next((m for m in before[target.name].modes if m.id == target.mode_id), None)
+        if target.enabled and wanted and not _mode_matches(snapshot.get(target.name), wanted):
+            return False
+    return True
 
 
 def cmd_on(cfg, args) -> int:
     owner = (getattr(args, "owner", None) or "manual").strip()
-    if activate(cfg, owner=owner, hint=client_hint(cfg, args)):
-        return 0
-    return 0 if getattr(args, "best_effort", False) else 1
+    lit = activate(cfg, owner=owner, hint=client_hint(cfg, args), client_hdr=client_wants_hdr())
+    return 0 if lit or getattr(args, "best_effort", False) else 1
 
 
 def cmd_off(cfg, args) -> int:
@@ -794,69 +999,96 @@ def cmd_gamescope_args(cfg, args) -> int:
 
 
 def cmd_rescue(cfg, _args) -> int:
-    """Light up every real monitor at its preferred mode, ignoring any saved state.
+    """Light up every real monitor at its largest mode, ignoring any saved state.
 
     The escape hatch for a dark desktop: mode ids are renumbered whenever the set of
     connected outputs changes, so a hand-written kscreen-doctor call with stale ids
-    silently fails. This resolves them fresh.
+    silently fails. This resolves them fresh. The dummy goes off only once a monitor is on.
     """
-    dummy_name = cfg["dummy"].strip()
-    try:
-        outputs = read_outputs()
-    except KScreenError as exc:
-        log(f"rescue failed: {exc}")
-        return 1
+    with StateLock():
+        state = read_state()
+        try:
+            outputs = read_outputs()
+            dummy_name = _dummy_name(cfg, state, outputs)
+            targets = _rescue_targets(outputs, dummy_name)
+            if not targets:
+                log("rescue: no non-dummy output is connected")
+                return 1
+            log(f"rescue: enabling {[t.name for t in targets]}")
+            apply_targets(targets)
+            names = {t.name for t in targets}
+            if not wait_until(lambda snap: any(snap[n].enabled for n in names & set(snap)),
+                              float(cfg["settle_timeout"])):
+                log("rescue: no monitor came on; leaving the dummy as it is")
+                return 1
+            if dummy_name in outputs:
+                apply_targets([Target(name=dummy_name, enabled=False)])
+        except KScreenError as exc:
+            log(f"rescue failed: {exc}")
+            return 1
+        _release_session(state)
+        clear_state()
+    log("rescue: desktop restored")
+    return 0
 
+
+def _dummy_name(cfg, state: dict, outputs: dict[str, Output]) -> str | None:
+    """The dummy's connector for commands that must work even when it cannot be identified."""
+    try:
+        return find_dummy(cfg, outputs).name
+    except KScreenError as exc:
+        log(str(exc))
+        return state.get("dummy")
+
+
+def _rescue_targets(outputs: dict[str, Output], dummy_name: str | None) -> list[Target]:
     targets, x = [], 0
     for output in outputs.values():
         if not output.connected or output.name == dummy_name:
             continue
         mode = max(output.modes, key=lambda m: (m.width * m.height, m.refresh), default=None)
-        targets.append(Target(
-            name=output.name, enabled=True, mode_id=mode.id if mode else None,
-            pos=(x, 0), scale=1.0, rotation=0, priority=len(targets) + 1,
-        ))
-        if mode:
-            x += mode.width
-
-    if not targets:
-        log("rescue: no non-dummy output is connected")
-        return 1
-
-    log(f"rescue: enabling {[t.name for t in targets]}")
-    try:
-        apply_targets(targets)
-    except KScreenError as exc:
-        log(f"rescue failed: {exc}")
-        return 1
-    clear_state()
-    log("rescue: desktop restored")
-    return 0
+        targets.append(Target(name=output.name, enabled=True, mode_id=mode.id if mode else None,
+                              pos=(x, 0), scale=1.0, priority=len(targets) + 1))
+        x += mode.width if mode else 0
+    return targets
 
 
 def cmd_status(cfg, _args) -> int:
     state = read_state()
-    session = sink_present()
-    print(f"mode:      {'REMOTE' if state.get('active') else 'desktop'}")
+    mode = "REMOTE" if state.get("active") else "desktop"
+    if state.get("restore_pending"):
+        mode += " (waiting to restore the desktop)"
+    elif state.get("paused"):
+        mode += " (Sunshine session paused)"
+    print(f"mode:      {mode}")
     if state.get("active"):
         print(f"owner:     {state.get('owner')}")
         print(f"dummy:     {state.get('dummy')} @ {state.get('mode')}")
         print(f"since:     {state.get('since')}")
-    print(f"session:   {'streaming' if session else 'idle'} ({STREAM_SINK})")
+    names = sink_names()
+    print(f"session:   {_session_label(names)}")
     try:
         outputs = read_outputs()
     except KScreenError as exc:
         print(f"outputs:   unavailable ({exc})")
         return 1
+    dummy_name = _dummy_name(cfg, state, outputs)
     print("outputs:")
     for output in sorted(outputs.values(), key=lambda o: (not o.enabled, o.priority, o.name)):
         flag = "on " if output.enabled else "off"
-        current = output.current_mode
-        detail = f"{current}" if current else "-"
-        tag = "  <- dummy" if output.name == cfg["dummy"].strip() else ""
+        detail = str(output.current_mode or "-")
+        tag = "  <- dummy" if output.name == dummy_name else ""
         print(f"  {flag} {output.name:<10} {detail:<18} pos={output.pos[0]},{output.pos[1]} "
               f"prio={output.priority}{tag}")
     return 0
+
+
+def _session_label(names: list[str] | None) -> str:
+    if names is None:
+        return "unknown (PipeWire did not answer)"
+    if STREAM_SINK in names:
+        return "Steam Remote Play"
+    return "Sunshine" if sunshine_sink_present(names) else "idle"
 
 
 def cmd_doctor(cfg, args) -> int:
@@ -865,88 +1097,93 @@ def cmd_doctor(cfg, args) -> int:
     print(f"state:     {STATE_PATH}")
     print(f"log:       {LOG_PATH}")
 
-    for tool in ("kscreen-doctor", "pactl"):
-        found = subprocess.run(["which", tool], capture_output=True, text=True).returncode == 0
+    for tool in ("kscreen-doctor", "pactl", "busctl"):
+        found = shutil.which(tool) is not None
         print(f"tool:      {tool} {'ok' if found else 'MISSING'}")
-        problems += 0 if found else 1
+        problems += not found
 
-    dummy_name = cfg["dummy"].strip()
     try:
         outputs = read_outputs()
     except KScreenError as exc:
         print(f"outputs:   FAILED ({exc})")
         return 1
 
+    dummy = None
+    try:
+        dummy = find_dummy(cfg, outputs)
+        dummy_error = "" if dummy.modes else f"{dummy.name} offers no modes"
+    except KScreenError as exc:
+        dummy_error = str(exc)
+
     print("connectors:")
     for output in outputs.values():
         name = edid_product_name(output.name) or "-"
-        mark = "  <- configured dummy" if output.name == dummy_name else ""
+        mark = "  <- dummy" if dummy and output.name == dummy.name else ""
         state = "connected" if output.connected else "disconnected"
         print(f"  {output.name:<10} {state:<13} edid={name!r}{mark}")
 
-    dummy = outputs.get(dummy_name)
-    if dummy is None or not dummy.connected:
-        print(f"dummy:     NOT CONNECTED ({dummy_name}) - fix 'dummy' in {CONFIG_PATH}")
+    if dummy_error:
+        print(f"dummy:     PROBLEM: {dummy_error}")
         problems += 1
     else:
-        hint = client_hint(cfg, args)
-        mode, reason = choose_dummy_mode(dummy, cfg, hint)
-        print(f"dummy:     {dummy_name} ok, {len(dummy.modes)} modes")
+        mode, reason = choose_dummy_mode(dummy, cfg, client_hint(cfg, args))
+        print(f"dummy:     {dummy.name} ok, {len(dummy.modes)} modes")
         print(f"selection: {mode} ({reason})")
 
     steam_log = Path(os.path.expanduser(cfg["steam_log"]))
     print(f"steam log: {steam_log} {'ok' if steam_log.exists() else 'MISSING'}")
     print(f"hint:      {latest_capture_hint(cfg) or 'none recent'}")
-    print(f"sunshine:  {sunshine_integration_status(dummy_name)}")
+    print(f"sunshine:  {sunshine_integration_status(dummy.name if dummy else None)}")
+    if edid_pinned_to_port():
+        print("kernel:    WARNING drm.edid_firmware names a port, so the dummy EDID can land on "
+              "a real monitor when ports are renumbered; remove it")
+        problems += 1
 
-    unit = subprocess.run(
-        ["systemctl", "--user", "is-active", f"{APP}.service"],
-        capture_output=True, text=True,
-    ).stdout.strip()
-    print(f"service:   {APP}.service is {unit or 'unknown'}")
-    problems += 0 if unit == "active" else 1
+    unit = _unit_state(f"{APP}.service")
+    print(f"service:   {APP}.service is {unit}")
+    problems += unit != "active"
 
     print(f"result:    {'all good' if problems == 0 else f'{problems} problem(s)'}")
     return 0 if problems == 0 else 1
 
 
-def sunshine_integration_status(dummy: str) -> str:
-    """Report whether Sunshine's prep commands hand sessions to this tool."""
+def _unit_state(unit: str) -> str:
+    try:
+        return run_tool("systemctl", "--user", "is-active", unit).stdout.strip() or "unknown"
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+
+
+def edid_pinned_to_port() -> bool:
+    try:
+        cmdline = (PROC_ROOT / "cmdline").read_text()
+    except OSError:
+        return False
+    return re.search(r"edid_firmware=\S*remoteplay-dummy", cmdline) is not None
+
+
+def sunshine_integration_status(dummy: str | None) -> str:
+    """Report whether Sunshine's prep commands hand sessions to this tool.
+
+    `output_name` can stay unset: the dummy is the only output by the time capture starts, and
+    Sunshine captures the first one. A connector name there goes stale when ports move.
+    """
     conf = CONFIG_HOME / "sunshine" / "sunshine.conf"
     if not conf.exists():
         return "not installed"
     try:
-        text = conf.read_text(encoding="utf-8")
+        lines = conf.read_text(encoding="utf-8").splitlines()
     except OSError as exc:
         return f"unreadable ({exc})"
-    prep = next(
-        (line for line in text.splitlines() if line.strip().startswith("global_prep_cmd")), ""
-    )
-    if APP not in prep:
+    settings = {key.strip(): value.strip() for key, _, value in
+                (line.partition("=") for line in lines) if value}
+    if APP not in settings.get("global_prep_cmd", ""):
         return f"installed, global_prep_cmd NOT wired - see {conf}"
-    output = next(
-        (line for line in text.splitlines() if line.strip().startswith("output_name")), ""
-    )
-    value = output.split("=", 1)[1].strip() if "=" in output else "unset"
-    warn = "" if value == dummy else f"; WARNING output_name={value}, expected {dummy} (the dummy connector)"
-    return f"wired via global_prep_cmd{warn}"
-
-
-def edid_product_name(connector: str) -> str | None:
-    """Pull the display product name descriptor out of the connector's raw EDID."""
-    for card in sorted(Path("/sys/class/drm").glob(f"card*-{connector}")):
-        try:
-            data = (card / "edid").read_bytes()
-        except OSError:
-            continue
-        if len(data) < 128:
-            continue
-        for offset in range(54, 126, 18):
-            block = data[offset:offset + 18]
-            if block[0:3] == b"\x00\x00\x00" and block[3] == 0xFC:
-                text = block[5:18].split(b"\n")[0]
-                return text.decode("ascii", "replace").strip()
-    return None
+    output = settings.get("output_name", "")
+    if output and dummy and not output.isdigit() and output != dummy:
+        return (f"wired via global_prep_cmd; WARNING output_name={output} is not the dummy "
+                f"({dummy}), remove that line")
+    return "wired via global_prep_cmd"
 
 
 def cmd_inhibit(_cfg, _args) -> int:
@@ -989,8 +1226,8 @@ class _Stopped(Exception):
 
 
 def cmd_watch(cfg, _args) -> int:
-    auto = cfg["auto"].strip().lower() in {"1", "true", "yes", "on"}
-    log(f"watching for {STREAM_SINK} (auto={'on' if auto else 'off'}, dummy={cfg['dummy']})")
+    log(f"watching for streaming sessions (auto={'on' if _enabled(cfg, 'auto') else 'off'}, "
+        f"dummy={cfg['dummy']})")
 
     def _stop(*_signal):
         raise _Stopped()
@@ -999,111 +1236,154 @@ def cmd_watch(cfg, _args) -> int:
     signal.signal(signal.SIGINT, _stop)
 
     try:
-        return _watch_loop(cfg, auto)
+        _drop_state_from_another_boot(cfg)
+        Watcher(cfg).run()
     except _Stopped:
         log("stopping; releasing any layout this daemon applied")
-        state = read_state()
-        if state.get("active") and state.get("owner") == "auto":
-            deactivate(cfg)
-        return 0
+        deactivate(cfg, owner="auto")
+    return 0
 
 
-def _watch_loop(cfg, auto: bool) -> int:
-    _recover_stale_state(cfg)
-    known = sink_present()
-    log(f"initial session state: {'streaming' if known else 'idle'}")
+def _drop_state_from_another_boot(cfg) -> None:
+    """Undo a session that a crash or power cut ended.
 
-    while True:
-        proc = subprocess.Popen(
-            ["pactl", "subscribe"],
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1,
-        )
-        try:
-            known = _consume_events(cfg, proc, auto, known)
-        finally:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-        log("pactl subscribe ended; reconnecting in 3s")
-        time.sleep(3)
-
-
-def _consume_events(cfg, proc, auto: bool, known: bool) -> bool:
-    """Sleep until a debounced sink event or the safety tick, so idle costs no subprocesses."""
-    selector = selectors.DefaultSelector()
-    selector.register(proc.stdout, selectors.EVENT_READ)
-    pending_until = None
-    last_reconcile = time.monotonic()
-    while proc.poll() is None:
-        deadline = pending_until if pending_until else last_reconcile + RECONCILE_INTERVAL
-        wait = max(0.05, min(MAX_SELECT_WAIT, deadline - time.monotonic()))
-        if selector.select(timeout=wait):
-            while True:
-                line = proc.stdout.readline()
-                if not line:
-                    return known
-                if "sink" in line or "server" in line:
-                    pending_until = time.monotonic() + EVENT_DEBOUNCE
-                if not selector.select(timeout=0):
-                    break
-            continue
-        if pending_until and time.monotonic() < pending_until:
-            continue
-        pending_until = None
-        last_reconcile = time.monotonic()
-        known = _reconcile(cfg, auto, known)
-    return known
-
-
-def _reconcile(cfg, auto: bool, known: bool) -> bool:
-    names = sink_names()
-    _reap_orphaned_sunshine_layout(cfg, names)
-    present = sink_present(names)
-    if present == known:
-        return known
-    log(f"session {'started' if present else 'ended'}")
-    if not auto:
-        return present
-    state = read_state()
-    if present and not state.get("active"):
-        activate(cfg, owner="auto")
-    elif not present and state.get("active") and state.get("owner") == "auto":
-        deactivate(cfg)
-    return present
-
-
-def _reap_orphaned_sunshine_layout(cfg, names: list[str]) -> None:
-    """Restore a Sunshine layout whose session ended without its undo command running.
-
-    Sunshine runs undo commands in sequence and waits on each, so an app's undo that never
-    exits (a `steam steam://close/...` that starts Steam instead of messaging it) blocks
-    the global undo forever and strands the desktop on the dummy. Sunshine's own null sink
-    exists for exactly the life of a session, so once it has been seen and is gone again,
-    the session is over whatever the undo chain is doing.
+    No session survives a reboot, but the state file and the layout KWin remembers both do, so
+    without this the desktop can come up on the dummy with every monitor off.
     """
     state = read_state()
-    if not (state.get("active") and state.get("owner") == "sunshine"):
-        return
-    if sunshine_sink_present(names):
-        if not state.get("sunshine_sink_seen"):
+    if state and state.get("boot") != boot_id():
+        log("found a session from before the last boot; restoring the desktop")
+        deactivate(cfg)
+
+
+SINK_EVENT = re.compile(rb"Event '(?:new|remove)' on (?:sink|server) #")
+
+
+class Watcher:
+    """Follows PipeWire's sinks and keeps the display layout in step with the session.
+
+    `pactl subscribe` reports every sink that comes or goes, so at idle nothing runs between
+    events but one check a minute. During a session the check runs every few seconds, because
+    monitors that lose or regain their link are only visible by looking.
+    """
+
+    def __init__(self, cfg) -> None:
+        self.cfg = cfg
+        self.auto = _enabled(cfg, "auto")
+        self.streaming: bool | None = None
+        self.connected: frozenset[str] | None = None
+        self.retry_at = 0.0
+
+    def run(self) -> None:
+        while True:
+            events = subprocess.Popen(
+                ["pactl", "subscribe"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                env={**os.environ, "LC_ALL": "C.UTF-8"},
+            )
+            try:
+                self._follow(events.stdout.fileno())
+            finally:
+                events.terminate()
+                try:
+                    events.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    events.kill()
+            log("pactl subscribe ended; reconnecting in 3s")
+            time.sleep(3)
+
+    def _follow(self, stream: int) -> None:
+        """Check once after subscribing, then after each burst of sink events and on every tick."""
+        selector = selectors.DefaultSelector()
+        selector.register(stream, selectors.EVENT_READ)
+        due = time.monotonic() + EVENT_DEBOUNCE
+        tail = b""
+        while True:
+            if selector.select(timeout=max(0.0, due - time.monotonic())):
+                chunk = os.read(stream, 65536)
+                if not chunk:
+                    return
+                *lines, tail = (tail + chunk).split(b"\n")
+                if any(SINK_EVENT.search(line) for line in lines):
+                    due = min(due, time.monotonic() + EVENT_DEBOUNCE)
+            if time.monotonic() >= due:
+                self.check()
+                due = time.monotonic() + (SESSION_TICK if read_state() else IDLE_TICK)
+
+    def check(self) -> None:
+        names = sink_names()
+        if names is None:
+            return
+        self._follow_steam(STREAM_SINK in names)
+        self._follow_sunshine(sunshine_sink_present(names))
+        self._follow_monitors()
+
+    def _follow_steam(self, streaming: bool) -> None:
+        """Steam's null sink exists for exactly the life of a Remote Play session."""
+        changed, self.streaming = streaming != self.streaming, streaming
+        state = read_state()
+        ours = state.get("active") and state.get("owner") == "auto"
+        if changed:
+            log(f"Steam session: {'streaming' if streaming else 'idle'}")
+        if streaming and changed and self.auto and (
+                not state.get("active") or state.get("restore_pending")):
+            activate(self.cfg, owner="auto", hint=latest_capture_hint(self.cfg))
+        elif not streaming and ours and not state.get("restore_pending"):
+            deactivate(self.cfg, owner="auto")
+
+    def _follow_sunshine(self, streaming: bool) -> None:
+        """Pause a Sunshine layout with its stream, and bring it back when the client resumes.
+
+        Sunshine runs its undo command when the app is quit, not when the client disconnects,
+        and it runs nothing at all when a client resumes. Undo commands also run in sequence,
+        so one that never exits holds back the one that restores the desktop. Sunshine's own
+        null sink exists for exactly the life of a stream and covers all three.
+        """
+        state = read_state()
+        paused = state.get("paused")
+        if paused and streaming:
+            log("the Sunshine session resumed; switching back to the dummy")
+            activate(self.cfg, owner=paused["owner"], hint=paused.get("hint"),
+                     client_hdr=paused.get("client_hdr"))
+            state = read_state()
+        if not state.get("active") or state.get("owner") != "sunshine" \
+                or state.get("restore_pending"):
+            return
+        if streaming and not state.get("sunshine_sink_seen"):
             with StateLock():
                 state = read_state()
                 if state.get("active"):
-                    state["sunshine_sink_seen"] = True
-                    write_state(state)
-        return
-    if state.get("sunshine_sink_seen"):
-        log("Sunshine's session sink is gone but its undo never ran; restoring the desktop")
-        deactivate(cfg, owner="sunshine")
+                    write_state({**state, "sunshine_sink_seen": True})
+        elif not streaming and state.get("sunshine_sink_seen"):
+            log("the Sunshine stream stopped; restoring the desktop until it resumes")
+            deactivate(self.cfg, owner="sunshine", pause=True)
 
+    def _follow_monitors(self) -> None:
+        """React to monitors coming and going while the dummy is supposed to be alone."""
+        connected = connected_connectors()
+        changed, self.connected = self.connected not in (None, connected), connected
+        state = read_state()
+        if not state.get("active"):
+            return
+        if state.get("restore_pending"):
+            if changed or time.monotonic() >= self.retry_at:
+                self.retry_at = time.monotonic() + RESTORE_RETRY_SECONDS
+                self._retry_restore(state)
+        elif changed:
+            log("a display was connected or lost during the session; checking the layout")
+            activate(self.cfg, owner=state["owner"], hint=state.get("hint"),
+                     client_hdr=state.get("client_hdr"), reassert=True)
 
-def _recover_stale_state(cfg) -> None:
-    state = read_state()
-    if state.get("active") and state.get("owner") == "auto" and not sink_present():
-        log("found stale remote-mode state from a previous run; restoring desktop")
-        deactivate(cfg)
+    def _retry_restore(self, state: dict) -> None:
+        try:
+            back = _desktop_is_back(state, read_outputs())
+        except KScreenError as exc:
+            log(f"cannot check the desktop: {exc}")
+            return
+        if back:
+            log("the desktop is back; dropping the saved layout")
+            clear_state()
+        else:
+            deactivate(self.cfg)
 
 
 COMMANDS = {
@@ -1122,7 +1402,7 @@ COMMANDS = {
 def main() -> int:
     parser = argparse.ArgumentParser(
         prog=APP,
-        description="Route remote play sessions to a dummy HDMI output.",
+        description="Route game streaming sessions to a dummy plug.",
     )
     parser.add_argument(
         "command",
