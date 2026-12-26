@@ -1,5 +1,6 @@
 [Unit]
-Description=Route Steam Remote Play sessions to the dummy output
+Description=Route game streaming sessions to the dummy plug
+Documentation=https://github.com/guitaripod/remoteplay-display
 PartOf=graphical-session.target
 After=graphical-session.target
 

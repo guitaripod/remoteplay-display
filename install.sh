@@ -1,20 +1,34 @@
 #!/usr/bin/env bash
+# Link the commands and the user service into place, or take them out again with --uninstall.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BIN="${XDG_BIN_HOME:-$HOME/.local/bin}"
 CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/remoteplay-display"
 UNITS="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+COMMANDS=(remoteplay-display steam-app-launch rpd-gamescope rpd-stream-x11)
 
-for tool in kscreen-doctor pactl python3; do
+## Remove a link this script made, leaving anything that is not a link alone.
+unlink_if_ours() {
+    if [ -L "$1" ]; then unlink "$1"; fi
+}
+
+if [ "${1:-}" = --uninstall ]; then
+    "$REPO/remoteplay-display" off || true
+    systemctl --user disable --now remoteplay-display.service || true
+    for command in "${COMMANDS[@]}"; do unlink_if_ours "$BIN/$command"; done
+    unlink_if_ours "$UNITS/remoteplay-display.service"
+    systemctl --user daemon-reload
+    echo "removed; your settings are still in $CONFIG"
+    exit 0
+fi
+
+for tool in kscreen-doctor pactl busctl python3; do
     command -v "$tool" >/dev/null || { echo "missing required tool: $tool" >&2; exit 1; }
 done
 
 mkdir -p "$BIN" "$CONFIG" "$UNITS"
-ln -sfn "$REPO/remoteplay-display" "$BIN/remoteplay-display"
-ln -sfn "$REPO/steam-app-launch" "$BIN/steam-app-launch"
-ln -sfn "$REPO/rpd-gamescope" "$BIN/rpd-gamescope"
-ln -sfn "$REPO/rpd-stream-x11" "$BIN/rpd-stream-x11"
+for command in "${COMMANDS[@]}"; do ln -sfn "$REPO/$command" "$BIN/$command"; done
 ln -sfn "$REPO/remoteplay-display.service" "$UNITS/remoteplay-display.service"
 
 if [ -f "$CONFIG/config.ini" ]; then
@@ -25,7 +39,8 @@ else
 fi
 
 systemctl --user daemon-reload
-systemctl --user enable --now remoteplay-display.service
+systemctl --user enable remoteplay-display.service
+systemctl --user restart remoteplay-display.service
 
 case ":$PATH:" in
     *":$BIN:"*) ;;
