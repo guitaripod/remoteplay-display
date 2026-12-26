@@ -1,161 +1,223 @@
 #!/usr/bin/env python3
-"""Build and install a synthetic EDID that gives a dummy plug the modes a streaming host needs."""
+"""Build a synthetic EDID for a dummy plug and apply it to that plug, whichever port it is on."""
 
 from __future__ import annotations
 
 import argparse
+import fcntl
+import math
+import os
+import re
+import shutil
+import struct
 import subprocess
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
-MANUFACTURER = "RPD"
+VENDOR = "RPD"
 PRODUCT_NAME = "RPD Dummy"
-PRODUCT_CODE = 0x0001
-SERIAL = 0x00000000
-MANUFACTURE_WEEK = 1
-MANUFACTURE_YEAR = 2026
 SCREEN_WIDTH_MM = 520
-MAX_TMDS_MHZ = 600
-LEGACY_VSDB_MAX_TMDS_MHZ = 340
-
 SRGB_CHROMATICITY = bytes([0xEE, 0x91, 0xA3, 0x54, 0x4C, 0x99, 0x26, 0x0F, 0x50, 0x54])
 
+HDMI_MAX_MHZ = 600
+MIDBW_MHZ = 340
+LOWBW_MHZ = 160
+LEGACY_VSDB_MAX_MHZ = 340
+
+PANEL_MAX_NITS = 1200
+PANEL_MAX_FALL_NITS = 600
+PANEL_MIN_NITS = 0.0005
+
+MIN_VBLANK_SECONDS = 460e-6
+HBLANK_MIN = 160
+HBLANK_MAX = 560
+VBLANK_MIN = 8
+VBLANK_MAX = 400
+HBACK = 80
+HSYNC = 32
+VFRONT = 3
+VSYNC = 5
+CLOCK_STEP_HZ = 10_000
+
+BASE_BLOCK_MODES = 2
+MAX_MODES = 7
+
+SYSFS_DRM = Path("/sys/class/drm")
 DEBUGFS_DRI = Path("/sys/kernel/debug/dri")
+SYSFS_I2C = Path("/sys/bus/i2c/devices")
+DEV = Path("/dev")
+BLOB_PATH = Path("/lib/firmware/edid/remoteplay-dummy.edid")
+PLUG_PATH = Path("/etc/remoteplay-display/plug.edid")
+I2C_SLAVE = 0x0703
+EDID_ADDRESS = 0x50
+EDID_HEADER = b"\x00\xff\xff\xff\xff\xff\xff\x00"
 
 
-class Timing:
-    """One detailed timing descriptor, expressed the way `cvt` prints a modeline."""
+class EdidError(RuntimeError):
+    pass
 
-    def __init__(self, label, clock_khz, hactive, hsync_start, hsync_end, htotal,
-                 vactive, vsync_start, vsync_end, vtotal, hsync_pos, vsync_pos):
-        self.label = label
-        self.clock_khz = clock_khz
-        self.hactive = hactive
-        self.hblank = htotal - hactive
-        self.hfront = hsync_start - hactive
-        self.hsync = hsync_end - hsync_start
-        self.vactive = vactive
-        self.vblank = vtotal - vactive
-        self.vfront = vsync_start - vactive
-        self.vsync = vsync_end - vsync_start
-        self.hsync_pos = hsync_pos
-        self.vsync_pos = vsync_pos
+
+@dataclass(frozen=True)
+class Mode:
+    """One detailed timing whose refresh rate is exactly integral."""
+
+    width: int
+    height: int
+    refresh: int
+    htotal: int
+    vtotal: int
+    size_mm: tuple[int, int]
 
     @property
-    def refresh(self) -> float:
-        return self.clock_khz * 1000 / ((self.hactive + self.hblank) * (self.vactive + self.vblank))
+    def clock_hz(self) -> int:
+        return self.htotal * self.vtotal * self.refresh
 
     @property
-    def size_mm(self) -> tuple[int, int]:
-        """Physical size implied by this mode's aspect ratio, which EDID expects per descriptor."""
-        return SCREEN_WIDTH_MM, round(SCREEN_WIDTH_MM * self.vactive / self.hactive)
+    def clock_mhz(self) -> float:
+        return self.clock_hz / 1e6
+
+    def __str__(self) -> str:
+        return f"{self.width}x{self.height}@{self.refresh}"
 
     def encode(self) -> bytes:
-        pixel_clock = round(self.clock_khz / 10)
-        if not 0 < pixel_clock <= 0xFFFF:
-            raise ValueError(f"{self.label}: pixel clock out of EDID range")
+        hblank, vblank = self.htotal - self.width, self.vtotal - self.height
+        hfront = hblank - HSYNC - HBACK
         width_mm, height_mm = self.size_mm
-        flags = 0x18 | (0x04 if self.vsync_pos else 0) | (0x02 if self.hsync_pos else 0)
-        return bytes([
-            pixel_clock & 0xFF,
-            pixel_clock >> 8,
-            self.hactive & 0xFF,
-            self.hblank & 0xFF,
-            ((self.hactive >> 8) << 4) | (self.hblank >> 8),
-            self.vactive & 0xFF,
-            self.vblank & 0xFF,
-            ((self.vactive >> 8) << 4) | (self.vblank >> 8),
-            self.hfront & 0xFF,
-            self.hsync & 0xFF,
-            ((self.vfront & 0x0F) << 4) | (self.vsync & 0x0F),
-            ((self.hfront >> 8) << 6) | ((self.hsync >> 8) << 4)
-            | (((self.vfront >> 4) & 0x03) << 2) | ((self.vsync >> 4) & 0x03),
+        return struct.pack("<H", self.clock_hz // CLOCK_STEP_HZ) + bytes([
+            self.width & 0xFF,
+            hblank & 0xFF,
+            ((self.width >> 8) << 4) | (hblank >> 8),
+            self.height & 0xFF,
+            vblank & 0xFF,
+            ((self.height >> 8) << 4) | (vblank >> 8),
+            hfront & 0xFF,
+            HSYNC,
+            (VFRONT << 4) | VSYNC,
+            (hfront >> 8) << 6,
             width_mm & 0xFF,
             height_mm & 0xFF,
             ((width_mm >> 8) << 4) | (height_mm >> 8),
             0,
             0,
-            flags,
+            0x1A,
         ])
 
 
-TIMINGS = [
-    Timing("1920x1200@90",  297000, 1920, 2072, 2280, 2640, 1200, 1203, 1209, 1250, False, True),
-    Timing("3840x2160@60",  533280, 3840, 3888, 3920, 4000, 2160, 2163, 2168, 2222, True, False),
-    Timing("2560x1440@120", 497760, 2560, 2608, 2640, 2720, 1440, 1443, 1448, 1525, True, False),
-    Timing("1920x1080@120", 287040, 1920, 1968, 2000, 2080, 1080, 1083, 1088, 1150, True, False),
-    Timing("1920x1080@90",  265680, 1920, 2064, 2272, 2624, 1080, 1083, 1088, 1125, False, True),
-    Timing("1920x1200@89",  293700, 1920, 2072, 2280, 2640, 1200, 1203, 1209, 1250, False, True),
-    Timing("2560x1600@90",  559440, 2560, 2776, 3056, 3552, 1600, 1603, 1609, 1750, False, True),
-]
+def exact_mode(width: int, height: int, refresh: int, height_mm: int | None = None) -> Mode:
+    """The cheapest reduced-blanking timing that scans out at exactly `refresh` Hz.
 
-BASE_BLOCK_TIMINGS = 2
-
-
-def manufacturer_id(code: str) -> bytes:
-    packed = 0
-    for letter in code:
-        packed = (packed << 5) | (ord(letter) - ord("A") + 1)
-    return bytes([packed >> 8, packed & 0xFF])
-
-
-def range_limits_descriptor() -> bytes:
-    """Required by EDID 1.3, which the HDMI specification mandates alongside an HDMI VSDB.
-
-    Bounds are deliberately wider than the timing list so the established 640x480 fallback
-    stays inside them; nothing is receiving this signal, so there is no reason to be tight.
+    EDID stores the pixel clock in 10 kHz units, so a geometry whose htotal*vtotal*refresh is
+    not a multiple of 10000 is rounded at encode time and scans at a slightly wrong rate.
+    Sunshine samples the scanout on its own timer, so that residue shows up as a skipped frame
+    every few seconds whatever the bitrate. This searches the blanking space for the cheapest
+    geometry that divides cleanly, at or above the CVT-RB 160-pixel horizontal blank and the
+    460 us minimum vertical blank.
     """
-    vertical = [t.refresh for t in TIMINGS]
-    horizontal = [t.clock_khz / (t.hactive + t.hblank) for t in TIMINGS]
-    return bytes([
-        0, 0, 0, 0xFD, 0,
-        24,
-        int(max(vertical)) + 2,
-        15,
-        int(max(horizontal)) + 5,
-        -(-MAX_TMDS_MHZ // 10),
-        0x00, 0x0A, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20,
-    ])
+    best = None
+    for vtotal in range(height + VBLANK_MIN, height + VBLANK_MAX + 1):
+        if (vtotal - height) / (vtotal * refresh) < MIN_VBLANK_SECONDS:
+            continue
+        step = CLOCK_STEP_HZ // math.gcd(vtotal * refresh, CLOCK_STEP_HZ)
+        htotal = -(-(width + HBLANK_MIN) // step) * step
+        if htotal > width + HBLANK_MAX:
+            continue
+        clock = htotal * vtotal * refresh
+        if clock > HDMI_MAX_MHZ * 1e6:
+            continue
+        key = (clock, htotal)
+        if best is None or key < best[0]:
+            best = (key, htotal, vtotal)
+    if best is None:
+        raise EdidError(f"no exact timing fits {width}x{height}@{refresh} under "
+                        f"{HDMI_MAX_MHZ} MHz")
+    if height_mm is None:
+        height_mm = round(SCREEN_WIDTH_MM * height / width)
+    return Mode(width, height, refresh, best[1], best[2], (SCREEN_WIDTH_MM, height_mm))
 
 
-def text_descriptor(tag: int, text: str) -> bytes:
-    payload = text.encode("ascii")[:13]
-    payload += b"\n" if len(payload) < 13 else b""
-    payload = payload.ljust(13, b" ")
-    return bytes([0, 0, 0, tag, 0]) + payload
+def default_modes(max_clock: int) -> list[Mode]:
+    """The mode table for a link that carries `max_clock` MHz, preferred mode first.
+
+    A DisplayPort dummy is link-trained and every mode above the trained rate is discarded, so
+    one table cannot serve every plug: listing modes the link refuses leaves only 640x480.
+    """
+    if max_clock > MIDBW_MHZ:
+        specs = [(2400, 1500, 144), (2560, 1600, 120), (3840, 2160, 60), (2560, 1440, 120),
+                 (1920, 1200, 144), (1920, 1200, 89), (1920, 1080, 120)]
+    elif max_clock > LOWBW_MHZ:
+        specs = [(1920, 1200, 90), (2316, 1512, 60, 325), (1920, 1200, 120), (1280, 800, 90),
+                 (1280, 800, 120)]
+    else:
+        specs = [(1920, 1200, 60), (1920, 1080, 60), (2560, 1600, 30), (2560, 1440, 30),
+                 (1680, 1050, 75), (1280, 800, 120), (1280, 720, 120)]
+    return [exact_mode(*spec) for spec in specs]
+
+
+def ladder_modes(width: int, height: int, low: int, high: int) -> list[Mode]:
+    """One resolution at rising refresh rates, for finding where a link starts refusing modes."""
+    count = min(MAX_MODES, high - low + 1)
+    rates = [low + round(i * (high - low) / max(1, count - 1)) for i in range(count)]
+    return [exact_mode(width, height, rate) for rate in rates]
+
+
+def parse_mode(spec: str) -> Mode:
+    match = re.fullmatch(r"(\d+)x(\d+)@(\d+)", spec)
+    if not match:
+        raise EdidError(f"{spec!r} is not WIDTHxHEIGHT@HZ with a whole-number rate")
+    return exact_mode(*map(int, match.groups()))
+
+
+def parse_ladder(spec: str) -> list[Mode]:
+    match = re.fullmatch(r"(\d+)x(\d+):(\d+)-(\d+)", spec)
+    if not match or int(match.group(3)) > int(match.group(4)):
+        raise EdidError(f"{spec!r} is not WIDTHxHEIGHT:LOW-HIGH")
+    return ladder_modes(*map(int, match.groups()))
 
 
 def with_checksum(block: bytearray) -> bytes:
-    block[127] = (-sum(block[:127])) & 0xFF
+    block[127] = -sum(block[:127]) & 0xFF
     return bytes(block)
 
 
-def build_base_block() -> bytes:
+def vendor_id(code: str) -> bytes:
+    packed = 0
+    for letter in code:
+        packed = (packed << 5) | (ord(letter) - ord("A") + 1)
+    return packed.to_bytes(2, "big")
+
+
+def range_limits_descriptor(modes: list[Mode], max_clock: int) -> bytes:
+    """Wide display range limits, so the established 640x480 fallback stays inside them."""
+    vertical = max(150, *(mode.refresh + 1 for mode in modes))
+    horizontal = max(250, *(mode.vtotal * mode.refresh // 1000 + 1 for mode in modes))
+    if max(vertical, horizontal) > 255:
+        raise EdidError("a mode scans faster than an EDID range descriptor can state (255)")
+    limits = [24, vertical, 15, horizontal, max_clock // 10]
+    return bytes([0, 0, 0, 0xFD, 0, *limits, 0x00, 0x0A]) + b" " * 6
+
+
+def name_descriptor(name: str) -> bytes:
+    return bytes([0, 0, 0, 0xFC, 0]) + (name + "\n").encode("ascii").ljust(13)[:13]
+
+
+def base_block(modes: list[Mode], max_clock: int) -> bytes:
     block = bytearray(128)
-    block[0:8] = bytes([0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00])
-    block[8:10] = manufacturer_id(MANUFACTURER)
-    block[10:12] = PRODUCT_CODE.to_bytes(2, "little")
-    block[12:16] = SERIAL.to_bytes(4, "little")
-    block[16] = MANUFACTURE_WEEK
-    block[17] = MANUFACTURE_YEAR - 1990
-    block[18], block[19] = 1, 3
-    block[20] = 0x80
-    block[21] = round(TIMINGS[0].size_mm[0] / 10)
-    block[22] = round(TIMINGS[0].size_mm[1] / 10)
-    block[23] = 120
-    block[24] = 0x06
+    block[0:8] = EDID_HEADER
+    block[8:10] = vendor_id(VENDOR)
+    block[10] = 1
+    block[16:18] = bytes([1, 2026 - 1990])
+    block[18:25] = bytes([1, 3, 0x80, 52, 32, 120, 0x06])
     block[25:35] = SRGB_CHROMATICITY
     block[35] = 0x20
-    for slot in range(8):
-        block[38 + slot * 2] = 0x01
-        block[39 + slot * 2] = 0x01
-
-    for index in range(BASE_BLOCK_TIMINGS):
-        offset = 54 + index * 18
-        block[offset:offset + 18] = TIMINGS[index].encode()
-    block[90:108] = range_limits_descriptor()
-    block[108:126] = text_descriptor(0xFC, PRODUCT_NAME)
+    block[38:54] = b"\x01" * 16
+    for index, mode in enumerate(modes[:BASE_BLOCK_MODES]):
+        block[54 + index * 18:72 + index * 18] = mode.encode()
+    if len(modes) < BASE_BLOCK_MODES:
+        block[72:90] = bytes([0, 0, 0, 0x10]).ljust(18, b"\x00")
+    block[90:108] = range_limits_descriptor(modes, max_clock)
+    block[108:126] = name_descriptor(PRODUCT_NAME)
     block[126] = 1
     return with_checksum(block)
 
@@ -165,115 +227,300 @@ def vendor_block(oui: bytes, payload: bytes) -> bytes:
     return bytes([(3 << 5) | len(body)]) + body
 
 
-def build_cta_block() -> bytes:
-    """CTA-861 extension: HDMI 2.0 capability declarations plus the overflow timings.
+def hdr_blocks() -> bytes:
+    """Colorimetry and HDR static metadata, sized to the brightest client panel.
 
-    The legacy HDMI VSDB may not advertise above 340 MHz; rates beyond that belong to the
-    HDMI Forum VSDB, which is what actually unlocks 4K60 RGB here.
+    Without these KDE cannot put the dummy into HDR, Sunshine reports HDR as off and the client
+    never negotiates HEVC Main10. CTA-861 encodes luminance as 50 * 2**(code/32) nits and the
+    minimum as max * (code/255)**2 / 100.
     """
-    data_blocks = b"".join([
-        vendor_block(bytes([0x03, 0x0C, 0x00]),
-                     bytes([0x10, 0x00, 0x00, LEGACY_VSDB_MAX_TMDS_MHZ // 5])),
-        vendor_block(bytes([0xD8, 0x5D, 0xC4]),
-                     bytes([0x01, MAX_TMDS_MHZ // 5, 0x80, 0x00])),
+    peak = round(32 * math.log2(PANEL_MAX_NITS / 50))
+    full_frame = round(32 * math.log2(PANEL_MAX_FALL_NITS / 50))
+    black = round(255 * math.sqrt(PANEL_MIN_NITS * 100 / PANEL_MAX_NITS))
+    return bytes([0xE3, 0x05, 0xC0, 0x00, 0xE6, 0x06, 0x0F, 0x01, peak, full_frame, black])
+
+
+def cta_block(modes: list[Mode], max_clock: int) -> bytes:
+    """CTA-861 extension: HDMI 2.0 and HDR capabilities plus the modes the base block cannot hold.
+
+    The legacy HDMI block may not advertise above 340 MHz; higher rates belong to the HDMI Forum
+    block, which is what unlocks 4K60 RGB.
+    """
+    forum_clock = max_clock // 5 if max_clock > LEGACY_VSDB_MAX_MHZ else 0
+    data = b"".join([
+        vendor_block(b"\x03\x0c\x00", bytes([0x10, 0, 0, LEGACY_VSDB_MAX_MHZ // 5])),
+        vendor_block(b"\xd8\x5d\xc4", bytes([0x01, forum_clock, 0x80, 0])),
         bytes([(7 << 5) | 2, 0x00, 0x4A]),
+        hdr_blocks(),
     ])
-    timings = b"".join(t.encode() for t in TIMINGS[BASE_BLOCK_TIMINGS:])
-    dtd_offset = 4 + len(data_blocks)
-    if dtd_offset + len(timings) > 127:
-        raise ValueError("CTA extension overflows; drop a timing")
-
-    block = bytearray(128)
-    block[0], block[1] = 0x02, 0x03
-    block[2] = dtd_offset
-    block[3] = 0x80
-    block[4:dtd_offset] = data_blocks
-    block[dtd_offset:dtd_offset + len(timings)] = timings
-    return with_checksum(block)
+    timings = b"".join(mode.encode() for mode in modes[BASE_BLOCK_MODES:])
+    header = bytes([0x02, 0x03, 4 + len(data), 0x80])
+    return with_checksum(bytearray((header + data + timings).ljust(128, b"\x00")))
 
 
-def build() -> bytes:
-    return build_base_block() + build_cta_block()
+def build(modes: list[Mode], max_clock: int) -> bytes:
+    if not 1 <= len(modes) <= MAX_MODES:
+        raise EdidError(f"an EDID holds 1 to {MAX_MODES} modes, not {len(modes)}")
+    for mode in modes:
+        if mode.clock_mhz > max_clock:
+            raise EdidError(f"{mode} needs {mode.clock_mhz:.2f} MHz, over the {max_clock} MHz "
+                            "ceiling")
+    return base_block(modes, max_clock) + cta_block(modes, max_clock)
 
 
-def connector_debugfs(connector: str) -> Path:
+@dataclass(frozen=True)
+class Port:
+    """A connected DRM connector and the EDID the kernel currently serves for it."""
+
+    name: str
+    path: Path
+    edid: bytes
+
+    @property
+    def synthetic(self) -> bool:
+        return self.edid[8:10] == vendor_id(VENDOR)
+
+
+def product_name(edid: bytes) -> str:
+    for offset in range(54, 126, 18):
+        if edid[offset:offset + 4] == b"\x00\x00\x00\xfc":
+            return edid[offset + 5:offset + 18].split(b"\n")[0].decode("ascii", "replace").strip()
+    return "unnamed"
+
+
+def identity(edid: bytes) -> bytes:
+    """The vendor, product, serial and date fields, which name one physical display."""
+    return edid[8:18]
+
+
+def connected_ports() -> list[Port]:
+    ports = []
+    for path in sorted(SYSFS_DRM.glob("card*-*")):
+        try:
+            if (path / "status").read_text().strip() != "connected":
+                continue
+            edid = (path / "edid").read_bytes()
+        except OSError:
+            continue
+        if len(edid) >= 128:
+            ports.append(Port(path.name.split("-", 1)[1], path, edid))
+    return ports
+
+
+def gpu_i2c_buses() -> list[Path]:
+    """The i2c buses that belong to a display adapter.
+
+    Address 0x50 on a motherboard SMBus is a memory module, so nothing outside a GPU is touched.
+    """
+    gpus = {(card / "device").resolve() for card in SYSFS_DRM.glob("card*")
+            if "-" not in card.name}
+    return [DEV / bus.name for bus in sorted(SYSFS_I2C.glob("i2c-*"))
+            if gpus & set(bus.resolve().parents)]
+
+
+def read_i2c_edid(device: Path) -> bytes:
+    """The EDID stored in the display itself, which an override in the kernel does not hide."""
+    fd = os.open(device, os.O_RDWR)
+    try:
+        fcntl.ioctl(fd, I2C_SLAVE, EDID_ADDRESS)
+        os.write(fd, b"\x00")
+        return os.read(fd, 128)
+    finally:
+        os.close(fd)
+
+
+def hardware_edids() -> list[bytes]:
+    found = []
+    for device in gpu_i2c_buses():
+        try:
+            edid = read_i2c_edid(device)
+        except OSError:
+            continue
+        if edid[:8] == EDID_HEADER:
+            found.append(edid)
+    return found
+
+
+def hardware_edid(port: Port, ports: list[Port]) -> bytes:
+    """The plug's own EDID, seen through an override by eliminating every other display."""
+    if not port.synthetic:
+        return port.edid[:128]
+    others = {identity(p.edid) for p in ports if not p.synthetic}
+    left = [edid for edid in hardware_edids() if identity(edid) not in others]
+    if len(left) == 1:
+        return left[0]
+    raise EdidError(f"{port.name} already carries the synthetic EDID and its own could not be "
+                    "read over i2c. Load i2c-dev, or run `dummy-edid clear` first")
+
+
+def port_named(name: str, ports: list[Port]) -> Port:
+    if name == "auto":
+        synthetic = [p for p in ports if p.synthetic]
+        if len(synthetic) == 1:
+            return synthetic[0]
+        raise EdidError("no single port carries the synthetic EDID; name the plug's connector: "
+                        + describe(ports))
+    for port in ports:
+        if port.name == name:
+            return port
+    raise EdidError(f"{name} is not connected; connected: {describe(ports)}")
+
+
+def describe(ports: list[Port]) -> str:
+    return ", ".join(f"{p.name} ({product_name(p.edid)})" for p in ports) or "nothing"
+
+
+def locate_plug(plug: bytes, ports: list[Port]) -> Port | None:
+    """The port the recorded plug is on now.
+
+    A port still serving the plug's own EDID wins over one serving the synthetic EDID: when both
+    exist, connector names moved and the override landed on a real monitor.
+    """
+    genuine = [p for p in ports if not p.synthetic and identity(p.edid) == identity(plug)]
+    synthetic = [p for p in ports if p.synthetic]
+    if genuine:
+        return genuine[0]
+    return synthetic[0] if len(synthetic) == 1 else None
+
+
+def override_file(connector: str) -> Path:
     matches = sorted(DEBUGFS_DRI.glob(f"*/{connector}/edid_override"))
     if not matches:
-        raise SystemExit(f"no edid_override for {connector} under {DEBUGFS_DRI} (need root?)")
+        raise EdidError(f"no edid_override for {connector} under {DEBUGFS_DRI} (run as root?)")
     return matches[0]
 
 
 def reprobe(connector: str) -> None:
-    """Force a disconnect/reconnect so compositors re-enumerate modes, not just re-read the EDID.
+    """Force a disconnect and reconnect, because KWin caches a connector's mode list."""
+    for status in sorted(SYSFS_DRM.glob(f"card*-{connector}/status")):
+        for value in ("off", "detect"):
+            status.write_text(value)
+            time.sleep(1.0)
 
-    KWin caches a connector's mode list from when the output appeared, so a bare "detect" leaves
-    it serving the pre-override modes even though the kernel already has the new ones.
-    """
-    for status in sorted(Path("/sys/class/drm").glob(f"card*-{connector}/status")):
-        status.write_text("off")
-        time.sleep(1.0)
-        status.write_text("detect")
-        time.sleep(1.0)
+
+def chosen_modes(args) -> list[Mode]:
+    if args.ladder:
+        return parse_ladder(args.ladder)
+    if args.mode:
+        return [parse_mode(spec) for spec in args.mode]
+    return default_modes(args.max_clock)
+
+
+def cmd_show(args) -> int:
+    modes = chosen_modes(args)
+    data = build(modes, args.max_clock)
+    for mode in modes:
+        print(f"{str(mode):<16} {mode.clock_mhz:7.2f} MHz  {mode.htotal}x{mode.vtotal} total")
+    if shutil.which("edid-decode"):
+        print()
+        sys.stdout.flush()
+        return subprocess.run(["edid-decode", "--check"], input=data).returncode
+    return 0
 
 
 def cmd_write(args) -> int:
-    data = build()
-    Path(args.out).write_bytes(data)
-    print(f"wrote {args.out} ({len(data)} bytes)")
+    modes = chosen_modes(args)
+    data = build(modes, args.max_clock)
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_bytes(data)
+    print(f"wrote {args.out}: {', '.join(map(str, modes))}")
+    return 0
+
+
+def cmd_record(args) -> int:
+    ports = connected_ports()
+    port = port_named(args.connector, ports)
+    edid = hardware_edid(port, ports)
+    args.plug.parent.mkdir(parents=True, exist_ok=True)
+    args.plug.write_bytes(edid)
+    print(f"recorded the plug on {port.name} as {product_name(edid)!r} in {args.plug}")
+    return 0
+
+
+def cmd_apply(args) -> int:
+    """Put the synthetic EDID on the recorded plug, and take it off any port it does not belong on."""
+    plug, blob = args.plug.read_bytes(), args.source.read_bytes()
+    deadline = time.monotonic() + args.wait
+    while (port := locate_plug(plug, connected_ports())) is None:
+        if time.monotonic() >= deadline:
+            raise EdidError(f"the plug {product_name(plug)!r} is not connected; connected: "
+                            f"{describe(connected_ports())}")
+        time.sleep(0.25)
+    for other in connected_ports():
+        if other.synthetic and other.name != port.name:
+            print(f"{other.name} carries the synthetic EDID but is not the plug; resetting it")
+            override_file(other.name).write_bytes(b"reset")
+            reprobe(other.name)
+    override_file(port.name).write_bytes(blob)
+    print(f"applied {args.source} to {port.name}")
     return 0
 
 
 def cmd_install(args) -> int:
-    data = Path(args.source).read_bytes() if args.source else build()
-    target = connector_debugfs(args.connector)
-    target.write_bytes(data)
-    if args.no_reprobe:
-        print(f"installed {len(data)} bytes to {target} (no reprobe)")
-        return 0
-    reprobe(args.connector)
-    print(f"installed {len(data)} bytes to {target} and forced a reprobe")
-    print("NOTE: the reprobe looks like a hotplug, so KWin may rearrange your outputs.")
+    data = args.source.read_bytes()
+    port = port_named(args.connector, connected_ports())
+    override_file(port.name).write_bytes(data)
+    reprobe(port.name)
+    print(f"installed {args.source} on {port.name}; it now offers:")
+    for port in connected_ports():
+        if port.edid == data:
+            print((port.path / "modes").read_text().strip())
     return 0
 
 
 def cmd_clear(args) -> int:
-    connector_debugfs(args.connector).write_bytes(b"reset")
-    reprobe(args.connector)
-    print(f"cleared EDID override on {args.connector}")
+    port = port_named(args.connector, connected_ports())
+    override_file(port.name).write_bytes(b"reset")
+    reprobe(port.name)
+    print(f"cleared the EDID override on {port.name}")
     return 0
 
 
-def cmd_show(_args) -> int:
-    data = build()
-    for timing in TIMINGS:
-        drift = abs(timing.refresh - round(timing.refresh))
-        verdict = "exact" if drift < 1e-6 else f"OFF BY {drift:.4f} Hz"
-        print(f"  {timing.label:<16} {timing.clock_khz / 1000:7.2f} MHz  "
-              f"{timing.refresh:10.6f} Hz  {verdict}")
-    decoder = subprocess.run(["which", "edid-decode"], capture_output=True)
-    if decoder.returncode == 0:
-        print()
-        result = subprocess.run(["edid-decode"], input=data, capture_output=True)
-        sys.stdout.write(result.stdout.decode("utf-8", "replace"))
-    return 0
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="dummy-edid", description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
 
+    modes = argparse.ArgumentParser(add_help=False)
+    modes.add_argument("--max-clock", type=int, default=HDMI_MAX_MHZ, metavar="MHZ",
+                       help="pixel clock the link can carry (default: %(default)s)")
+    modes.add_argument("--mode", action="append", metavar="WxH@HZ",
+                       help=f"use these modes instead of the built-in table, up to {MAX_MODES}")
+    modes.add_argument("--ladder", metavar="WxH:LOW-HIGH",
+                       help="one resolution at rising rates, to find a link's ceiling")
 
-COMMANDS = {"show": cmd_show, "write": cmd_write, "install": cmd_install, "clear": cmd_clear}
+    port = argparse.ArgumentParser(add_help=False)
+    port.add_argument("--connector", default="auto",
+                      help="the plug's connector (default: the one with the synthetic EDID)")
+    source = argparse.ArgumentParser(add_help=False)
+    source.add_argument("--source", type=Path, default=BLOB_PATH, metavar="FILE")
+    plug = argparse.ArgumentParser(add_help=False)
+    plug.add_argument("--plug", type=Path, default=PLUG_PATH, metavar="FILE",
+                      help="where the plug's own EDID is recorded (default: %(default)s)")
 
+    commands.add_parser("show", parents=[modes], help="print the modes and check the EDID"
+                        ).set_defaults(run=cmd_show)
+    write = commands.add_parser("write", parents=[modes], help="write the EDID to a file")
+    write.add_argument("--out", type=Path, default=Path("dummy.edid"), metavar="FILE")
+    write.set_defaults(run=cmd_write)
+    commands.add_parser("record", parents=[port, plug], help="remember which plug is the dummy"
+                        ).set_defaults(run=cmd_record)
+    apply = commands.add_parser("apply", parents=[source, plug],
+                                help="find the plug and override its EDID (used at boot)")
+    apply.add_argument("--wait", type=float, default=0, metavar="SECONDS",
+                       help="how long to wait for the plug to appear")
+    apply.set_defaults(run=cmd_apply)
+    commands.add_parser("install", parents=[port, source],
+                        help="override live, with a hotplug that rearranges your outputs"
+                        ).set_defaults(run=cmd_install)
+    commands.add_parser("clear", parents=[port], help="remove a live override"
+                        ).set_defaults(run=cmd_clear)
 
-def main() -> int:
-    parser = argparse.ArgumentParser(
-        prog="dummy-edid",
-        description="Build and install a synthetic EDID for a dummy HDMI plug.",
-    )
-    parser.add_argument("command", nargs="?", default="show", choices=list(COMMANDS))
-    parser.add_argument("--connector", default="HDMI-A-2")
-    parser.add_argument("--out", default="dummy.edid")
-    parser.add_argument("--source", help="install this prebuilt blob instead of generating one")
-    parser.add_argument("--no-reprobe", action="store_true",
-                        help="skip the hotplug cycle; correct when running before the compositor")
-    args = parser.parse_args()
-    return COMMANDS[args.command](args)
+    args = parser.parse_args(argv)
+    try:
+        return args.run(args)
+    except (EdidError, OSError) as exc:
+        print(f"dummy-edid: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

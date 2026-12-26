@@ -1,0 +1,14 @@
+[Unit]
+Description=Apply the synthetic EDID to the dummy plug
+Documentation=https://github.com/guitaripod/remoteplay-display
+Requires=sys-kernel-debug.mount
+After=sys-kernel-debug.mount
+Before=display-manager.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/dummy-edid apply --wait 5
+
+[Install]
+WantedBy=graphical.target
