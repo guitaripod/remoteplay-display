@@ -61,6 +61,7 @@ DEFAULTS = {
     "auto": "true",
     "hdr": "auto",
     "inhibit_idle": "true",
+    "pause_night_light": "true",
     "scratch_desktop": "true",
     "scratch_desktop_name": "Streaming",
     "settle_timeout": "10.0",
@@ -516,7 +517,7 @@ def choose_dummy_mode(dummy: Output, cfg, hint=None) -> tuple[Mode, str]:
 
 
 def start_inhibitor(cfg) -> int | None:
-    if not _enabled(cfg, "inhibit_idle"):
+    if not (_enabled(cfg, "inhibit_idle") or _enabled(cfg, "pause_night_light")):
         return None
     try:
         child = subprocess.Popen(
@@ -1391,8 +1392,20 @@ def sunshine_integration_status(dummy: str | None, virtual: bool = False) -> str
     return "wired via global_prep_cmd"
 
 
-def cmd_inhibit(_cfg, _args) -> int:
-    accept_stop_signals()
+def pause_night_light():
+    """Pause Night Light; KWin resumes it when the returned connection closes."""
+    name = "org.kde.KWin.NightLight"
+    try:
+        import dbus
+
+        session = dbus.SessionBus()
+        session.get_object(name, "/org/kde/KWin/NightLight").inhibit(dbus_interface=name)
+        return session
+    except Exception as exc:
+        log(f"could not pause Night Light: {exc}")
+
+
+def inhibit_idle() -> list:
     holds = []
     try:
         import dbus
@@ -1416,10 +1429,21 @@ def cmd_inhibit(_cfg, _args) -> int:
         ))
     except Exception as exc:
         log(f"dbus inhibit unavailable ({exc}); falling back to systemd-inhibit")
-        os.execvp("systemd-inhibit", [
+        subprocess.Popen([
             "systemd-inhibit", "--what=idle:sleep", f"--who={APP}",
-            "--why=Steam Remote Play session", "--mode=block", "sleep", "infinity",
+            "--why=Steam Remote Play session", "--mode=block",
+            "tail", f"--pid={os.getpid()}", "-f", "/dev/null",
         ])
+    return holds
+
+
+def cmd_inhibit(cfg, _args) -> int:
+    accept_stop_signals()
+    holds = []
+    if _enabled(cfg, "pause_night_light"):
+        holds.append(pause_night_light())
+    if _enabled(cfg, "inhibit_idle"):
+        holds.append(inhibit_idle())
 
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     signal.signal(signal.SIGINT, lambda *_: sys.exit(0))

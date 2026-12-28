@@ -76,6 +76,7 @@ def session():
         config = root / "config/remoteplay-display/config.ini"
         config.parent.mkdir(parents=True)
         config.write_text(CONFIG)
+        (root / "config/kwinrc").write_text("[NightColor]\nActive=true\n[Wayland]\nInputMethod=\n")
         (root / "bus.conf").write_text(BUS_CONFIG.format(path=root / "bus"))
         quiet = dict(env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
         log = (root / "kwin.log").open("w")
@@ -163,6 +164,32 @@ def test_a_virtual_output_round_trips(session, tmp_path):
         assert session.layout() == before
     finally:
         config.write_text(CONFIG)
+
+
+@pytest.mark.parametrize("setting, paused", [("true", "true"), ("false", "false")])
+def test_night_light_is_paused_for_the_session(session, setting, paused):
+    pytest.importorskip("dbus")
+    config = Path(session.env["XDG_CONFIG_HOME"]) / "remoteplay-display/config.ini"
+    config.write_text(f"{CONFIG}pause_night_light = {setting}\n".replace("idle = false", "idle = true"))
+
+    def inhibited():
+        return session.run("busctl", "--user", "get-property", "org.kde.KWin.NightLight",
+                           "/org/kde/KWin/NightLight", "org.kde.KWin.NightLight",
+                           "inhibited").stdout.split()[-1]
+
+    def settles_on(value):
+        deadline = time.monotonic() + 5
+        while inhibited() != value and time.monotonic() < deadline:
+            time.sleep(0.1)
+        return inhibited() == value
+
+    session.rpd("on", DBUS_SYSTEM_BUS_ADDRESS="unix:path=/nonexistent")
+    time.sleep(1)
+    streaming = settles_on(paused)
+    session.rpd("off")
+    config.write_text(CONFIG)
+    assert streaming
+    assert settles_on("false")
 
 
 PACTL = """#!/bin/sh

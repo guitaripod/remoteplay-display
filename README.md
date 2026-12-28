@@ -92,6 +92,7 @@ If you are ever left with dark monitors, run `rescue` over SSH. The shell needs 
 | `hdr` | `auto` | `auto` follows Moonlight's HDR switch, or `true` / `false` |
 | `auto` | `true` | react to Steam Remote Play sessions |
 | `inhibit_idle` | `true` | keep the computer awake during a session |
+| `pause_night_light` | `true` | pause Plasma's Night Light during a session; needs `python-dbus` |
 | `scratch_desktop` | `true` | stream on an empty virtual desktop, so your own windows stay out of the picture |
 | `scratch_desktop_name` | `Streaming` | what that desktop is called |
 | `steam_log` | `~/.steam/steam/logs/streaming_log.txt` | where Steam writes the client's screen size |
