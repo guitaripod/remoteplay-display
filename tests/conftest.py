@@ -54,6 +54,7 @@ class Desktop:
         self.current_desktop = "1" * 36
         self.generation = 0
         self.inhibitors: set[int] = set()
+        self.helper_works = True
 
     def add(self, name, modes, edid, enabled=True, pos=(0, 0), scale=1, rotation=1, hdr=None,
             wcg=None):
@@ -103,9 +104,29 @@ class Desktop:
     def run_tool(self, *args, timeout=10):
         self.calls.append(args)
         handler = {"kscreen-doctor": self._kscreen, "pactl": self._pactl,
-                   "busctl": self._busctl}.get(args[0])
+                   "busctl": self._busctl, "pkill": self._pkill}.get(args[0])
         code, out = handler(args[1:]) if handler else (0, "")
         return subprocess.CompletedProcess(args, code, out, "" if code == 0 else "failed")
+
+    def start_virtual_helper(self, width, height):
+        """KWin adds the output at 60 Hz, with no EDID, and shuffles the priorities of the others."""
+        if not self.helper_works:
+            return SimpleNamespace(poll=lambda: 1)
+        for output in self.outputs.values():
+            output["priority"] += 1
+        self.outputs["Virtual-RPD"] = dict(modes=[(width, height, 60.0)],
+                                           current=(width, height, 60.0),
+                                           enabled=True, pos=(0, 0), scale=1, rotation=1,
+                                           priority=1, connected=True, edid=b"", hdr=None,
+                                           wcg=None)
+        return SimpleNamespace(poll=lambda: None)
+
+    def _pkill(self, args):
+        """The virtual output goes with its helper; KWin must have a monitor lit by then."""
+        assert args[0] == "-KILL", "a helper that inherited a blocked SIGTERM would stay"
+        if self.outputs.pop("Virtual-RPD", None):
+            assert self.enabled(), "the last lit output was removed"
+        return 0, ""
 
     def _pactl(self, _args):
         if not self.pipewire_up:
@@ -123,6 +144,10 @@ class Desktop:
         ids = self._mode_ids()
         for arg in args:
             _, name, key, *value = arg.split(".", 3)
+            if key == "addCustomMode":
+                width, height, mhz, _blanking = value[0].split(".")
+                self.outputs[name]["modes"].append((int(width) // 8 * 8, int(height), int(mhz) / 1000))
+                continue
             self._set(self.outputs[name], name, key, value[0] if value else "", ids)
         self.generation += 1
         return 0, ""
@@ -158,6 +183,8 @@ class Desktop:
             currentModeId=modes.get(output["current"], ""),
             modes=[dict(id=i, size=dict(width=m[0], height=m[1]), refreshRate=m[2])
                    for m, i in modes.items()])
+        if name == "Virtual-RPD" and output["enabled"]:
+            del described["enabled"]
         for key in ("hdr", "wcg"):
             if output[key] is not None:
                 described[key] = output[key]
@@ -214,6 +241,7 @@ def desktop(rpd, tmp_path, monkeypatch):
     desk.add("DP-4", [(3840, 2160, 165.0), (3840, 2160, 60.0)], edid_named("Odyssey Ark"),
              rotation=8)
     monkeypatch.setattr(rpd, "run_tool", desk.run_tool)
+    monkeypatch.setattr(rpd, "start_virtual_helper", desk.start_virtual_helper)
     monkeypatch.setattr(rpd, "start_inhibitor", lambda _cfg: desk.inhibitors.add(4242) or 4242)
     monkeypatch.setattr(rpd, "stop_inhibitor", desk.inhibitors.discard)
     monkeypatch.setattr(rpd, "_is_inhibitor", lambda pid: pid in desk.inhibitors)

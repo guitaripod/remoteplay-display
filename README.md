@@ -18,7 +18,7 @@ I wrote it because a game streamed to a Steam Deck otherwise renders at the moni
 
 ## Install
 
-You need KDE Plasma 6 on Wayland, PipeWire, Python 3.11 or newer, and an HDMI or DisplayPort dummy plug.
+You need KDE Plasma 6 on Wayland, PipeWire, Python 3.11 or newer, and an HDMI or DisplayPort dummy plug or a [virtual output](#virtual-output).
 
 ```sh
 git clone https://github.com/guitaripod/remoteplay-display
@@ -34,7 +34,7 @@ connectors:
   DP-2       connected     edid='LINDY32118_V0'
 ```
 
-Then tell it which one is the plug. There are two ways:
+Then tell it which one is the plug, unless you use a virtual output. There are two ways:
 
 - **Give the plug better modes (recommended).** Follow [Dummy EDID](#dummy-edid). The plug is then found automatically, whichever port it is on.
 - **Use the plug as it is.** Set `dummy = edid:LINDY32118_V0` in `~/.config/remoteplay-display/config.ini` and restart the service with `systemctl --user restart remoteplay-display`.
@@ -85,6 +85,7 @@ If you are ever left with dark monitors, run `rescue` over SSH. The shell needs 
 | --- | --- | --- |
 | `dummy` | `auto` | `auto` finds the plug by the EDID below; `edid:NAME` by its own EDID name; or a connector such as `DP-2` |
 | `ignore` | *(empty)* | outputs that are never switched, saved or rescued, such as a KVM: connectors or `edid:NAME`, separated by commas |
+| `virtual` | `false` | stream from a [virtual output](#virtual-output) instead of a plug; `dummy` is not used then |
 | `mode` | `auto` | `auto`, or one mode to always use, such as `1920x1080@120` |
 | `min_mode` | `1920x1080` | prefer modes at least this large; frame rate and aspect ratio still come first |
 | `fallback_mode` | `1920x1080@120` | used when the client's screen is unknown |
@@ -99,6 +100,23 @@ If you are ever left with dark monitors, run `rescue` over SSH. The shell needs 
 | `rescue_max_refresh` | `0` | the fastest rate `rescue` may pick, such as `120`, for a graphics card that cannot light every monitor at full speed; `0` is no limit |
 
 Connector names follow the order displays come up in, so a reboot or a new cable can give the plug's name to a real monitor. That is why the first two forms of `dummy` are better than the third.
+
+## Virtual output
+
+KWin can create a display that needs no plug. With `virtual = true` each session gets one made for the client's size and refresh rate, such as 3840x2160@165 for a television, and it is removed when the desktop is back.
+
+It needs Plasma 6.6 or newer; I only tested it on 6.8. `install.sh` builds the small helper that holds the display. That needs a C compiler, `wayland-scanner` and the Wayland client headers (`wayland-devel` on Fedora). It also writes a `.desktop` file, because KWin only lets programs named in one create displays. Run it again if you installed those packages later.
+
+In `sunshine.conf`, set:
+
+```
+capture = kwin
+```
+
+The portal asks again for every new display, and this one is new in every session.
+
+- **No HDR yet.** As of Plasma 6.8, virtual outputs are SDR only. HDR screen capture is planned for Plasma 6.9.
+- **Rates can be slightly off.** KWin calculates the timings itself. The tool asks for the rate that lands closest, so 165 Hz at 4K comes out within a few mHz.
 
 ## Dummy EDID
 

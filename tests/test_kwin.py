@@ -72,7 +72,7 @@ def session():
         env.update(XDG_RUNTIME_DIR=tmp, XDG_CONFIG_HOME=f"{tmp}/config",
                    XDG_STATE_HOME=f"{tmp}/state", XDG_CACHE_HOME=f"{tmp}/cache",
                    DBUS_SESSION_BUS_ADDRESS=f"unix:path={tmp}/bus",
-                   KSCREEN_BACKEND_INPROCESS="1", QT_QPA_PLATFORM="offscreen")
+                   KSCREEN_BACKEND_INPROCESS="1", KWIN_WAYLAND_NO_PERMISSION_CHECKS="1", QT_QPA_PLATFORM="offscreen")
         config = root / "config/remoteplay-display/config.ini"
         config.parent.mkdir(parents=True)
         config.write_text(CONFIG)
@@ -135,6 +135,34 @@ def test_rescue_lights_every_monitor(session):
     session.rpd("rescue")
     assert set(session.layout()) == {"Virtual-0", "Virtual-1"}
     assert session.desktops() == "1"
+
+
+@pytest.mark.skipif(not all(map(shutil.which, ("cc", "pkg-config", "wayland-scanner"))),
+                    reason="the virtual output helper cannot be built")
+def test_a_virtual_output_round_trips(session, tmp_path):
+    subprocess.run([REPO / "build-virtual-output.sh", tmp_path / "rpd-virtual-output"], check=True)
+    config = Path(session.env["XDG_CONFIG_HOME"]) / "remoteplay-display/config.ini"
+    config.write_text(f"{CONFIG}virtual = true\n")
+    log = Path(session.env["XDG_STATE_HOME"]) / "remoteplay-display/remoteplay-display.log"
+    before = session.layout()
+    try:
+        for size, width in (("3840x2160@165", 3840), ("2316x1512@120", 2320)):
+            switched = session.run(str(REPO / "remoteplay-display"), "on", "--client", size,
+                                   XDG_BIN_HOME=str(tmp_path))
+            if "Unsupported compositing type" in log.read_text():
+                pytest.skip("KWin has no OpenGL here, which virtual outputs need")
+            assert switched.returncode == 0, switched.stderr
+            outputs = json.loads(session.run("kscreen-doctor", "--json").stdout)["outputs"]
+            virtual = next(o for o in outputs if o["name"] == "Virtual-RPD")
+            mode = next(m for m in virtual["modes"] if m["id"] == virtual["currentModeId"])
+            assert mode["size"]["width"] == width
+            assert abs(mode["refreshRate"] - float(size.split("@")[1])) < 0.02
+            assert not any(o.get("enabled") for o in outputs)
+        session.rpd("off", XDG_BIN_HOME=str(tmp_path))
+        assert "Virtual-RPD" not in session.run("kscreen-doctor", "--json").stdout
+        assert session.layout() == before
+    finally:
+        config.write_text(CONFIG)
 
 
 PACTL = """#!/bin/sh

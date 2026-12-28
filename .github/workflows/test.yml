@@ -9,9 +9,9 @@ jobs:
     container: archlinux:latest
     timeout-minutes: 15
     steps:
-      - run: pacman -Syu --noconfirm git kwin libkscreen libpulse python-pytest shellcheck v4l-utils
+      - run: pacman -Syu --noconfirm git kwin libkscreen libpulse python-pytest shellcheck v4l-utils gcc pkgconf wayland
       - uses: actions/checkout@v4
-      - run: shellcheck install.sh install-edid.sh rpd-gamescope rpd-stream-x11 steam-app-launch
+      - run: shellcheck install.sh build-virtual-output.sh install-edid.sh rpd-gamescope rpd-stream-x11 steam-app-launch
       - name: Run the tests as a normal user, which KWin requires
         run: |
           setcap -r /usr/bin/kwin_wayland || true

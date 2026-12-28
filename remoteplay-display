@@ -31,7 +31,10 @@ IDLE_TICK = 60.0
 RESTORE_RETRY_SECONDS = 30.0
 REFRESH_TOLERANCE = 0.05
 INHIBITOR_EXIT_SECONDS = 2.0
+CADENCE_TOLERANCE = 0.01
 SYNTHETIC_EDID_NAME = "RPD Dummy"
+VIRTUAL_HELPER = "rpd-virtual-output"
+VIRTUAL_OUTPUT = "Virtual-RPD"
 TRUTHY = {"1", "true", "yes", "on"}
 
 DRM_ROOT = Path("/sys/class/drm")
@@ -49,6 +52,7 @@ LOG_MAX_BYTES = 2 * 1024 * 1024
 DEFAULTS = {
     "dummy": "auto",
     "ignore": "",
+    "virtual": "false",
     "mode": "auto",
     "min_mode": "1920x1080",
     "fallback_mode": "1920x1080@120",
@@ -187,6 +191,7 @@ def read_outputs(retries: int = 3) -> dict[str, Output]:
 
 
 def _parse_output(raw: dict) -> Output:
+    """One output; kscreen-doctor leaves `enabled` out for a virtual output, which is on."""
     modes = tuple(
         Mode(
             id=str(m["id"]),
@@ -200,7 +205,7 @@ def _parse_output(raw: dict) -> Output:
     return Output(
         name=raw["name"],
         connected=bool(raw.get("connected")),
-        enabled=bool(raw.get("enabled")),
+        enabled=bool(raw.get("enabled", raw.get("connected") and raw.get("currentModeId"))),
         priority=int(raw.get("priority") or 0),
         pos=(int(pos.get("x", 0)), int(pos.get("y", 0))),
         scale=float(raw.get("scale") or 1.0),
@@ -556,6 +561,131 @@ def stop_inhibitor(pid: int | None) -> None:
         log(f"could not stop idle inhibitor {pid}: {exc}")
 
 
+def virtual_helper_path() -> Path:
+    """The installed helper; KWin only trusts the path install.sh wrote in its .desktop file."""
+    return Path(os.environ.get("XDG_BIN_HOME") or Path.home() / ".local/bin") / VIRTUAL_HELPER
+
+
+def virtual_geometry(cfg, hint) -> tuple[int, int, float]:
+    """The size and rate for a virtual output, which has no fixed modes to choose from.
+
+    A pinned `mode` wins, then the client's own screen, then `fallback_mode`. A client smaller
+    than `min_mode` is scaled up at its own aspect ratio. The width is a multiple of 8, because
+    KWin rounds custom modes down to one.
+    """
+    pinned = parse_mode_spec(cfg["mode"])
+    width, height, fps = (pinned or hint or parse_mode_spec(cfg["fallback_mode"])
+                          or parse_mode_spec(DEFAULTS["fallback_mode"]))
+    floor = parse_mode_spec(cfg["min_mode"])
+    if floor and not pinned and width * height < floor[0] * floor[1]:
+        scale = max(floor[0] / width, floor[1] / height)
+        width, height = (round(side * scale / 2) * 2 for side in (width, height))
+    return -(-width // 8) * 8, height, fps or 60.0
+
+
+def custom_mode_request(width: int, height: int, fps: float) -> tuple[int, str, float]:
+    """The addCustomMode refresh and blanking that land closest to `fps`, and the real rate.
+
+    KWin builds a custom mode with libxcvt, whose pixel clock moves in 250 kHz steps, so
+    asking for 165 Hz at 4K yields 164.938 Hz: a repeated frame every 16 s for a 165 fps
+    client. Running the same libxcvt here and nudging the request finds a rate within a
+    few mHz instead. Without libxcvt the plain request is used.
+    """
+    plain = (round(fps * 1000), "reduced", fps)
+    try:
+        import ctypes
+        lib = ctypes.CDLL("libxcvt.so.0")
+    except OSError:
+        return plain
+
+    class Info(ctypes.Structure):
+        _fields_ = [
+            ("hdisplay", ctypes.c_uint32), ("vdisplay", ctypes.c_uint32),
+            ("vrefresh", ctypes.c_float), ("hsync", ctypes.c_float),
+            ("dot_clock", ctypes.c_uint64),
+            ("hsync_start", ctypes.c_uint16), ("hsync_end", ctypes.c_uint16),
+            ("htotal", ctypes.c_uint16), ("vsync_start", ctypes.c_uint16),
+            ("vsync_end", ctypes.c_uint16), ("vtotal", ctypes.c_uint16),
+            ("mode_flags", ctypes.c_uint32),
+        ]
+
+    lib.libxcvt_gen_mode_info.restype = ctypes.POINTER(Info)
+    lib.libxcvt_gen_mode_info.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_float,
+                                          ctypes.c_bool, ctypes.c_bool]
+    libc = ctypes.CDLL(None)
+
+    def real_rate(mhz: int, reduced: bool) -> float:
+        ptr = lib.libxcvt_gen_mode_info(width, height, mhz / 1000, reduced, False)
+        info = ptr.contents
+        rate = info.dot_clock * 1000 / (info.htotal * info.vtotal)
+        libc.free(ptr)
+        return rate
+
+    target = round(fps * 1000)
+    candidates = (
+        (mhz, "reduced" if reduced else "full", real_rate(mhz, reduced))
+        for reduced in (True, False)
+        for mhz in range(target - 1000, target + 1001)
+    )
+    return min(candidates, key=lambda c: abs(c[2] - fps))
+
+
+def start_virtual_helper(width: int, height: int) -> subprocess.Popen:
+    helper = virtual_helper_path()
+    try:
+        with LOG_PATH.open("a", encoding="utf-8") as errors:
+            return subprocess.Popen(
+                [str(helper), VIRTUAL_OUTPUT.removeprefix("Virtual-"), str(width), str(height)],
+                start_new_session=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=errors,
+            )
+    except OSError as exc:
+        raise KScreenError(f"could not start {helper}: {exc}; run install.sh") from exc
+
+
+def stop_virtual_helper() -> None:
+    """Remove the virtual output, which KWin keeps for exactly as long as its helper runs.
+
+    SIGKILL, because the helper inherits a blocked SIGTERM from some launchers.
+    """
+    try:
+        run_tool("pkill", "-KILL", "-f", f"^{virtual_helper_path()} ")
+    except (OSError, subprocess.SubprocessError) as exc:
+        log(f"could not stop {VIRTUAL_HELPER}: {exc}")
+    wait_until(lambda snap: VIRTUAL_OUTPUT not in snap, ATTEMPT_SETTLE_SECONDS)
+
+
+def ready_virtual(cfg, outputs: dict[str, Output], size: tuple[int, int, float]) -> dict[str, Output]:
+    """The outputs with the virtual one among them, offering a mode of the wanted size and rate."""
+    width, height, fps = size
+    if VIRTUAL_OUTPUT not in outputs:
+        child = start_virtual_helper(width, height)
+        outputs = wait_until(lambda snap: VIRTUAL_OUTPUT in snap or child.poll() is not None,
+                             float(cfg["settle_timeout"])) or {}
+        if VIRTUAL_OUTPUT not in outputs:
+            stop_virtual_helper()
+            raise KScreenError(f"{VIRTUAL_OUTPUT} did not appear; the reason may be in {LOG_PATH}")
+    mhz, blanking, rate = custom_mode_request(width, height, fps)
+
+    def offered(snap: dict[str, Output]) -> bool:
+        output = snap.get(VIRTUAL_OUTPUT)
+        mode = output.match_mode(width, height, fps) if output else None
+        return mode is not None and abs(mode.refresh - fps) <= abs(rate - fps) + CADENCE_TOLERANCE
+
+    if offered(outputs):
+        return outputs
+    log(f"adding {width}x{height} at {mhz} mHz ({blanking} blanking) to {VIRTUAL_OUTPUT}")
+    try:
+        run_tool("kscreen-doctor",
+                 f"output.{VIRTUAL_OUTPUT}.addCustomMode.{width}.{height}.{mhz}.{blanking}")
+    except (OSError, subprocess.SubprocessError) as exc:
+        log(f"could not add the mode: {exc}")
+    return (wait_until(offered, ATTEMPT_SETTLE_SECONDS)
+            or wait_until(lambda snap: VIRTUAL_OUTPUT in snap, ATTEMPT_SETTLE_SECONDS) or outputs)
+
+
 def accept_stop_signals() -> None:
     """Undo a signal mask inherited from the launcher, which would make SIGTERM do nothing."""
     signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM, signal.SIGINT})
@@ -655,7 +785,14 @@ def _activate_locked(cfg, owner: str, hint, client_hdr: bool | None, reassert: b
         log(f"already in remote mode (owner={state.get('owner')})")
         return True
 
-    dummy = find_dummy(cfg, outputs)
+    desktop, virtual = outputs, _enabled(cfg, "virtual")
+    if virtual:
+        size = virtual_geometry(cfg, hint)
+        outputs = ready_virtual(cfg, outputs, size)
+        dummy = outputs[VIRTUAL_OUTPUT]
+        cfg = {**cfg, "mode": "{}x{}@{}".format(*size)}
+    else:
+        dummy = find_dummy(cfg, outputs)
     if not dummy.modes:
         log(f"dummy output {dummy.name!r} reports no modes; refusing to switch")
         return False
@@ -669,13 +806,14 @@ def _activate_locked(cfg, owner: str, hint, client_hdr: bool | None, reassert: b
         write_state({**state, "hint": hint, "client_hdr": client_hdr})
         return True
 
-    snapshot = _merge_snapshot(state.get("snapshot") if held else None, outputs, dummy.name)
+    snapshot = _merge_snapshot(state.get("snapshot") if held else None, desktop, dummy.name)
     state = {
         **(state if held else {}),
         "active": True,
         "owner": owner,
         "boot": boot_id(),
         "dummy": dummy.name,
+        "virtual": virtual,
         "mode": str(attempts[0][0]),
         "since": datetime.now().isoformat(timespec="seconds"),
         "snapshot": snapshot,
@@ -873,10 +1011,17 @@ def _release_session(state: dict) -> None:
 
 
 def _finish_session(cfg, state: dict) -> bool:
-    """Release the session and restore the desktop, keeping the snapshot until that worked."""
+    """Release the session and restore the desktop, keeping the snapshot until that worked.
+
+    A virtual output is removed after the restore and never switched off: KWin remembers a layout
+    per set of outputs, so the next session's virtual output would start switched off.
+    """
     _release_session(state)
-    if _restore(state.get("snapshot") or [], state.get("dummy", ""),
+    virtual = state.get("virtual")
+    if _restore(state.get("snapshot") or [], "" if virtual else state.get("dummy", ""),
                 float(cfg["settle_timeout"])):
+        if virtual:
+            stop_virtual_helper()
         clear_state()
         log("desktop layout restored")
         return True
@@ -1059,7 +1204,9 @@ def cmd_rescue(cfg, _args) -> int:
                               float(cfg["settle_timeout"])):
                 log("rescue: no monitor came on; leaving the dummy as it is")
                 return 1
-            if dummy_name in outputs:
+            if dummy_name == VIRTUAL_OUTPUT:
+                stop_virtual_helper()
+            elif dummy_name in outputs:
                 apply_targets([Target(name=dummy_name, enabled=False)])
         except KScreenError as exc:
             log(f"rescue failed: {exc}")
@@ -1072,6 +1219,8 @@ def cmd_rescue(cfg, _args) -> int:
 
 def _dummy_name(cfg, state: dict, outputs: dict[str, Output]) -> str | None:
     """The dummy's connector for commands that must work even when it cannot be identified."""
+    if state.get("virtual") or _enabled(cfg, "virtual"):
+        return VIRTUAL_OUTPUT
     try:
         return find_dummy(cfg, outputs).name
     except KScreenError as exc:
@@ -1150,10 +1299,12 @@ def cmd_doctor(cfg, args) -> int:
         print(f"outputs:   FAILED ({exc})")
         return 1
 
-    dummy = None
+    virtual = _enabled(cfg, "virtual")
+    dummy, dummy_error = None, ""
     try:
-        dummy = find_dummy(cfg, outputs)
-        dummy_error = "" if dummy.modes else f"{dummy.name} offers no modes"
+        if not virtual:
+            dummy = find_dummy(cfg, outputs)
+            dummy_error = "" if dummy.modes else f"{dummy.name} offers no modes"
     except KScreenError as exc:
         dummy_error = str(exc)
 
@@ -1166,7 +1317,14 @@ def cmd_doctor(cfg, args) -> int:
     if ignored_specs:
         print(f"ignored:   {', '.join(ignored_specs)}")
 
-    if dummy_error:
+    if virtual:
+        installed = os.access(virtual_helper_path(), os.X_OK)
+        width, height, fps = virtual_geometry(cfg, client_hint(cfg, args))
+        print(f"dummy:     {VIRTUAL_OUTPUT}, created for each session by "
+              f"{virtual_helper_path()} {'ok' if installed else 'MISSING - run install.sh'}")
+        print(f"selection: {width}x{height}@{fps:g}")
+        problems += not installed
+    elif dummy_error:
         print(f"dummy:     PROBLEM: {dummy_error}")
         problems += 1
     else:
@@ -1174,10 +1332,11 @@ def cmd_doctor(cfg, args) -> int:
         print(f"dummy:     {dummy.name} ok, {len(dummy.modes)} modes")
         print(f"selection: {mode} ({reason})")
 
+    name = VIRTUAL_OUTPUT if virtual else dummy.name if dummy else None
     steam_log = Path(os.path.expanduser(cfg["steam_log"]))
     print(f"steam log: {steam_log} {'ok' if steam_log.exists() else 'MISSING'}")
     print(f"hint:      {latest_capture_hint(cfg) or 'none recent'}")
-    print(f"sunshine:  {sunshine_integration_status(dummy.name if dummy else None)}")
+    print(f"sunshine:  {sunshine_integration_status(name, virtual)}")
     if edid_pinned_to_port():
         print("kernel:    WARNING drm.edid_firmware names a port, so the dummy EDID can land on "
               "a real monitor when ports are renumbered; remove it")
@@ -1206,7 +1365,7 @@ def edid_pinned_to_port() -> bool:
     return re.search(r"edid_firmware=\S*remoteplay-dummy", cmdline) is not None
 
 
-def sunshine_integration_status(dummy: str | None) -> str:
+def sunshine_integration_status(dummy: str | None, virtual: bool = False) -> str:
     """Report whether Sunshine's prep commands hand sessions to this tool.
 
     `output_name` can stay unset: the dummy is the only output by the time capture starts, and
@@ -1227,6 +1386,8 @@ def sunshine_integration_status(dummy: str | None) -> str:
     if output and dummy and not output.isdigit() and output != dummy:
         return (f"wired via global_prep_cmd; WARNING output_name={output} is not the dummy "
                 f"({dummy}), remove that line")
+    if virtual and settings.get("capture") != "kwin":
+        return "wired via global_prep_cmd; WARNING a virtual output needs capture = kwin"
     return "wired via global_prep_cmd"
 
 
@@ -1272,7 +1433,7 @@ class _Stopped(Exception):
 
 def cmd_watch(cfg, _args) -> int:
     log(f"watching for streaming sessions (auto={'on' if _enabled(cfg, 'auto') else 'off'}, "
-        f"dummy={cfg['dummy']})")
+        f"dummy={VIRTUAL_OUTPUT if _enabled(cfg, 'virtual') else cfg['dummy']})")
 
     def _stop(*_signal):
         raise _Stopped()
