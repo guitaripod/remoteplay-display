@@ -55,10 +55,12 @@ class Desktop:
         self.generation = 0
         self.inhibitors: set[int] = set()
 
-    def add(self, name, modes, edid, enabled=True, pos=(0, 0), scale=1, rotation=1, hdr=None):
+    def add(self, name, modes, edid, enabled=True, pos=(0, 0), scale=1, rotation=1, hdr=None,
+            wcg=None):
         self.outputs[name] = dict(modes=list(modes), current=modes[0], enabled=enabled, pos=pos,
                                   scale=scale, rotation=rotation, priority=len(self.outputs) + 1,
-                                  connected=True, edid=edid, hdr=hdr)
+                                  connected=True, edid=edid, hdr=hdr,
+                                  wcg=hdr if wcg is None else wcg)
         self._write_sysfs(name)
 
     def _write_sysfs(self, name):
@@ -141,10 +143,10 @@ class Desktop:
             output["priority"] = int(value)
         elif key == "rotation":
             output["rotation"] = {"none": 1, "left": 2, "inverted": 4, "right": 8}[value]
-        elif key == "hdr":
-            output["hdr"] = value == "enable"
         else:
-            assert key == "wcg", f"unknown setting {key}"
+            assert key in ("hdr", "wcg"), f"unknown setting {key}"
+            assert output[key] is not None, f"{name} has no {key}"
+            output[key] = value == "enable"
 
     def _describe(self, name):
         output = self.outputs[name]
@@ -156,8 +158,9 @@ class Desktop:
             currentModeId=modes.get(output["current"], ""),
             modes=[dict(id=i, size=dict(width=m[0], height=m[1]), refreshRate=m[2])
                    for m, i in modes.items()])
-        if output["hdr"] is not None:
-            described["hdr"] = output["hdr"]
+        for key in ("hdr", "wcg"):
+            if output[key] is not None:
+                described[key] = output[key]
         return described
 
     def _busctl(self, args):

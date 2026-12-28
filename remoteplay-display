@@ -110,6 +110,7 @@ class Output:
     current_mode_id: str
     hdr_capable: bool = False
     hdr_enabled: bool = False
+    wcg: bool | None = None
 
     @property
     def current_mode(self) -> Mode | None:
@@ -133,6 +134,7 @@ class Target:
     rotation: int | None = None
     priority: int | None = None
     hdr: bool | None = None
+    wcg: bool | None = None
 
 
 class KScreenError(RuntimeError):
@@ -191,6 +193,7 @@ def _parse_output(raw: dict) -> Output:
         current_mode_id=str(raw.get("currentModeId") or ""),
         hdr_capable="hdr" in raw,
         hdr_enabled=bool(raw.get("hdr")),
+        wcg=raw.get("wcg"),
     )
 
 
@@ -214,10 +217,9 @@ def apply_targets(targets: list[Target]) -> None:
         if target.priority is not None and target.priority > 0:
             args.append(f"output.{target.name}.priority.{target.priority}")
         args.append(f"output.{target.name}.enable")
-        if target.hdr is not None:
-            state = "enable" if target.hdr else "disable"
-            args.append(f"output.{target.name}.hdr.{state}")
-            args.append(f"output.{target.name}.wcg.{state}")
+        for setting, wanted in (("hdr", target.hdr), ("wcg", target.wcg)):
+            if wanted is not None:
+                args.append(f"output.{target.name}.{setting}.{'enable' if wanted else 'disable'}")
     if not args:
         return
     log(f"kscreen-doctor {' '.join(args)}")
@@ -691,7 +693,7 @@ def _light_dummy(name: str, outputs: dict[str, Output], attempts,
         try:
             live = read_outputs()[name].match_mode(mode.width, mode.height, mode.refresh) or mode
             apply_targets([Target(name=name, enabled=True, mode_id=live.id, pos=(0, 0), scale=1.0,
-                                  rotation=1, priority=1, hdr=hdr),
+                                  rotation=1, priority=1, hdr=hdr, wcg=hdr),
                            *(Target(name=other, enabled=False) for other in disabled)])
         except (KScreenError, KeyError) as exc:
             log(f"kscreen-doctor refused {mode}: {exc}")
@@ -774,6 +776,8 @@ def _merge_snapshot(saved: list[dict] | None, outputs: dict[str, Output],
             "scale": output.scale,
             "rotation": output.rotation,
             "mode": _mode_record(output),
+            "hdr": output.hdr_enabled if output.hdr_capable else None,
+            "wcg": output.wcg,
         })
     _repair_snapshot(snapshot)
     return snapshot
@@ -908,6 +912,8 @@ def _restore_targets(snapshot: list[dict], dummy_name: str,
             scale=entry.get("scale"),
             rotation=entry.get("rotation"),
             priority=entry.get("priority"),
+            hdr=entry.get("hdr") if output.hdr_capable else None,
+            wcg=entry.get("wcg") if output.wcg is not None else None,
         ))
     if not any(t.enabled for t in targets):
         log("no saved monitor is connected; leaving the dummy on until one is")

@@ -135,6 +135,17 @@ def test_hdr_follows_the_client_unless_configured(rpd, desktop, cfg, client_hdr,
     assert desktop.outputs["DP-2"]["hdr"] is expected
 
 
+def test_hdr_and_wide_colour_come_back_as_they_were(rpd, desktop, cfg):
+    desktop.outputs["DP-1"].update(hdr=True, wcg=True)
+    desktop.outputs["DP-3"].update(hdr=False, wcg=True)
+    rpd.activate(cfg, "sunshine", IPAD, client_hdr=False)
+    desktop.outputs["DP-1"].update(hdr=False, wcg=False)
+    desktop.outputs["DP-3"].update(hdr=True, wcg=False)
+    assert rpd.deactivate(cfg, owner="sunshine")
+    colours = {n: (o["hdr"], o["wcg"]) for n, o in desktop.outputs.items() if n != "DP-2"}
+    assert colours == {"DP-1": (True, True), "DP-3": (False, True), "DP-4": (None, None)}
+
+
 def test_the_dummy_is_found_after_the_ports_are_renumbered(rpd, desktop, cfg):
     desktop.swap_ports("DP-2", "DP-3")
     assert rpd.activate(cfg, "sunshine", IPAD)
