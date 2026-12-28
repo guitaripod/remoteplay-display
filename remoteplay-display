@@ -390,7 +390,7 @@ def sunshine_sink_present(names: list[str]) -> bool:
 
 CAPTURE_RE = re.compile(
     r"^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\]\[[\d.]+\] "
-    r"Maximum capture: (\d+)x(\d+) ([\d.]+) FPS"
+    r"(?:Client resolution: \d+x\d+, )?[Mm]aximum capture: (\d+)x(\d+) ([\d.]+) FPS"
 )
 
 

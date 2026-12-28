@@ -41,12 +41,16 @@ def test_without_a_client_the_fallback_mode_leads(rpd, cfg):
     assert str(rpd.choose_dummy_mode(dummy(rpd), cfg)[0]) == "1920x1200@90.00"
 
 
-def test_steam_hint_is_read_from_the_log_and_expires(rpd, cfg, tmp_path):
+@pytest.mark.parametrize("capture, expected", [
+    ("Maximum capture: 1280x800 89.00 FPS", (1280, 800, 89.0)),
+    ("Client resolution: 2732x2048, maximum capture: 2560x1440 60.00 FPS", (2560, 1440, 60.0)),
+])
+def test_steam_hint_is_read_from_the_log_and_expires(rpd, cfg, tmp_path, capture, expected):
     from datetime import datetime, timedelta
     log = tmp_path / "streaming_log.txt"
     cfg["steam_log"] = str(log)
-    line = "[{:%Y-%m-%d %H:%M:%S}][12.3] Maximum capture: 1280x800 89.00 FPS\n"
+    line = "[{:%Y-%m-%d %H:%M:%S}][12.3] " + capture + "\n"
     log.write_text(line.format(datetime.now()))
-    assert rpd.latest_capture_hint(cfg) == (1280, 800, 89.0)
+    assert rpd.latest_capture_hint(cfg) == expected
     log.write_text(line.format(datetime.now() - timedelta(minutes=5)))
     assert rpd.latest_capture_hint(cfg) is None
