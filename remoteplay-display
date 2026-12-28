@@ -1429,11 +1429,14 @@ def inhibit_idle() -> list:
         ))
     except Exception as exc:
         log(f"dbus inhibit unavailable ({exc}); falling back to systemd-inhibit")
-        subprocess.Popen([
-            "systemd-inhibit", "--what=idle:sleep", f"--who={APP}",
-            "--why=Steam Remote Play session", "--mode=block",
-            "tail", f"--pid={os.getpid()}", "-f", "/dev/null",
-        ])
+        try:
+            subprocess.Popen([
+                "systemd-inhibit", "--what=idle:sleep", f"--who={APP}",
+                "--why=Steam Remote Play session", "--mode=block",
+                "tail", f"--pid={os.getpid()}", "-f", "/dev/null",
+            ])
+        except OSError as missing:
+            log(f"could not keep the computer awake: {missing}")
     return holds
 
 

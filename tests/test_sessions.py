@@ -247,6 +247,13 @@ def test_an_inhibitor_that_ignores_sigterm_is_still_stopped(rpd, monkeypatch):
     child.returncode = 0
 
 
+def test_a_missing_systemd_inhibit_does_not_end_the_night_light_pause(rpd, monkeypatch, tmp_path):
+    monkeypatch.setitem(sys.modules, "dbus", None)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    assert rpd.inhibit_idle() == []
+    assert "could not keep the computer awake" in rpd.LOG_PATH.read_text()
+
+
 def test_state_from_the_previous_version_still_restores(rpd, desktop, cfg):
     before = desktop.layout()
     rpd.activate(cfg, "sunshine", IPAD)
