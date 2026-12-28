@@ -119,7 +119,6 @@ def test_a_sunshine_session_round_trips(session):
 
 
 def test_the_primary_and_an_upright_dummy_survive_a_session(session):
-    """Nothing here is in KWin's favour: the primary comes last and the dummy was left on its side."""
     session.run("kscreen-doctor", "output.Virtual-2.enable", "output.Virtual-2.rotation.left",
                 "output.Virtual-1.priority.1")
     session.run("kscreen-doctor", "output.Virtual-2.disable")

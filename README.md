@@ -56,7 +56,7 @@ If you disconnect without quitting the game, the desktop comes back, and resumin
 Two helpers for Sunshine's app list and Steam's launch options:
 
 - `steam-app-launch 2322010` starts a Steam game and waits until it exits, so quitting the game ends the session. It also helps with games that only listen to the first controller they see, such as God of War Ragnarök, because Sunshine's controller exists before the game starts.
-- `rpd-stream-x11 %command%` runs a native Wayland game under XWayland during a Sunshine session only. Without it Steam cannot see that the game has focus, so the controller opens the Steam overlay but cannot move in it. Use the full path in launch options.
+- `rpd-stream-x11 %command%` runs a native Wayland game under XWayland during a Sunshine session only. Without it Steam cannot see that the game has focus, so the controller opens the Steam overlay but cannot move in it. On an SDR stream it also starts Proton games without Wayland and HDR, which draw nothing there. Use the full path in launch options.
 
 Keep an app's own undo commands short-lived. Sunshine runs them one after another, so a bare `steam steam://close/bigpicture` that starts Steam blocks everything after it. This works:
 
