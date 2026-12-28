@@ -48,6 +48,7 @@ LOG_MAX_BYTES = 2 * 1024 * 1024
 
 DEFAULTS = {
     "dummy": "auto",
+    "ignore": "",
     "mode": "auto",
     "min_mode": "1920x1080",
     "fallback_mode": "1920x1080@120",
@@ -79,11 +80,16 @@ def log(message: str) -> None:
         pass
 
 
+ignored_specs: list[str] = []
+
+
 def load_config() -> configparser.SectionProxy:
+    """The settings, with `ignore` handed to `read_outputs` so no command can miss it."""
     parser = configparser.ConfigParser()
     parser["remoteplay"] = dict(DEFAULTS)
     if CONFIG_PATH.exists():
         parser.read(CONFIG_PATH, encoding="utf-8")
+    ignored_specs[:] = filter(None, map(str.strip, parser["remoteplay"]["ignore"].split(",")))
     return parser["remoteplay"]
 
 
@@ -148,7 +154,15 @@ def run_tool(*args: str, timeout: float = 10) -> subprocess.CompletedProcess:
                           env={**os.environ, "LC_ALL": "C.UTF-8"})
 
 
+def is_ignored(name: str) -> bool:
+    """Whether `ignore` names this output, by connector or as `edid:NAME`."""
+    return name in ignored_specs or any(
+        spec.startswith("edid:") and spec.removeprefix("edid:").strip() == edid_product_name(name)
+        for spec in ignored_specs)
+
+
 def read_outputs(retries: int = 3) -> dict[str, Output]:
+    """Every output KWin knows, apart from the ignored ones, which nothing here may touch."""
     last_error = ""
     for attempt in range(retries):
         try:
@@ -159,7 +173,8 @@ def read_outputs(retries: int = 3) -> dict[str, Output]:
             if result.returncode == 0:
                 try:
                     payload = json.loads(result.stdout)
-                    return {o.name: o for o in map(_parse_output, payload["outputs"])}
+                    return {o.name: o for o in map(_parse_output, payload["outputs"])
+                            if not is_ignored(o.name)}
                 except (ValueError, KeyError) as exc:
                     last_error = f"malformed JSON: {exc!r}"
             else:
@@ -1143,6 +1158,8 @@ def cmd_doctor(cfg, args) -> int:
         mark = "  <- dummy" if dummy and output.name == dummy.name else ""
         state = "connected" if output.connected else "disconnected"
         print(f"  {output.name:<10} {state:<13} edid={name!r}{mark}")
+    if ignored_specs:
+        print(f"ignored:   {', '.join(ignored_specs)}")
 
     if dummy_error:
         print(f"dummy:     PROBLEM: {dummy_error}")

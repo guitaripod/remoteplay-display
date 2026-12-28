@@ -171,6 +171,20 @@ def test_the_dummy_can_be_named_by_edid_or_connector(rpd, desktop, cfg, dummy):
     assert desktop.enabled() == {"DP-3"}
 
 
+@pytest.mark.parametrize("ignore", ["DP-4", "edid:Odyssey Ark", "HDMI-A-9, edid: Odyssey Ark"])
+def test_an_ignored_output_is_never_touched(rpd, desktop, ignore):
+    rpd.CONFIG_PATH.write_text(f"[remoteplay]\nignore = {ignore}\n")
+    cfg = rpd.load_config()
+    before = desktop.layout()
+    assert rpd.activate(cfg, "sunshine", IPAD)
+    assert desktop.enabled() == {"DP-2", "DP-4"}
+    assert "DP-4" not in {e["name"] for e in state(rpd)["snapshot"]}
+    assert rpd.deactivate(cfg, owner="sunshine")
+    assert desktop.layout() == before
+    assert rpd.cmd_rescue(cfg, None) == 0
+    assert not [a for call in desktop.calls for a in call if a.startswith("output.DP-4.")]
+
+
 @pytest.mark.parametrize("edid_source", [None, "DP-2"])
 def test_no_dummy_or_two_of_them_is_refused(rpd, desktop, cfg, edid_source):
     before = desktop.layout()

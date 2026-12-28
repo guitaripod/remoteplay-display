@@ -84,6 +84,7 @@ If you are ever left with dark monitors, run `rescue` over SSH. The shell needs 
 | key | default | meaning |
 | --- | --- | --- |
 | `dummy` | `auto` | `auto` finds the plug by the EDID below; `edid:NAME` by its own EDID name; or a connector such as `DP-2` |
+| `ignore` | *(empty)* | outputs that are never switched, saved or rescued, such as a KVM: connectors or `edid:NAME`, separated by commas |
 | `mode` | `auto` | `auto`, or one mode to always use, such as `1920x1080@120` |
 | `min_mode` | `1920x1080` | prefer modes at least this large; frame rate and aspect ratio still come first |
 | `fallback_mode` | `1920x1080@120` | used when the client's screen is unknown |
