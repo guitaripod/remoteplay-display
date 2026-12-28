@@ -200,6 +200,15 @@ def test_rescue_ends_the_whole_session(rpd, desktop, cfg):
     assert state(rpd) == {}
 
 
+@pytest.mark.parametrize("limit, ark", [("0", 165.0), ("60", 60.0), ("30", 165.0)])
+def test_rescue_can_be_kept_below_a_refresh_rate(rpd, desktop, cfg, limit, ark):
+    cfg["rescue_max_refresh"] = limit
+    rpd.activate(cfg, "sunshine", IPAD)
+    assert rpd.cmd_rescue(cfg, None) == 0
+    assert desktop.outputs["DP-4"]["current"] == (3840, 2160, ark)
+    assert desktop.outputs["DP-3"]["current"] == (3840, 2160, 144.05)
+
+
 def test_a_reused_pid_is_never_killed(rpd, monkeypatch, tmp_path):
     process = tmp_path / "77"
     process.mkdir()

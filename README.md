@@ -95,6 +95,7 @@ If you are ever left with dark monitors, run `rescue` over SSH. The shell needs 
 | `steam_log` | `~/.steam/steam/logs/streaming_log.txt` | where Steam writes the client's screen size |
 | `capture_hint_max_age` | `120` | seconds before that size is considered old |
 | `settle_timeout` | `10.0` | seconds to wait for KWin to apply a layout |
+| `rescue_max_refresh` | `0` | the fastest rate `rescue` may pick, such as `120`, for a graphics card that cannot light every monitor at full speed; `0` is no limit |
 
 Connector names follow the order displays come up in, so a reboot or a new cable can give the plug's name to a real monitor. That is why the first two forms of `dummy` are better than the third.
 

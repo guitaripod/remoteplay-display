@@ -59,6 +59,7 @@ DEFAULTS = {
     "scratch_desktop": "true",
     "scratch_desktop_name": "Streaming",
     "settle_timeout": "10.0",
+    "rescue_max_refresh": "0",
 }
 
 ROTATION_NAMES = {1: "none", 2: "left", 4: "inverted", 8: "right"}
@@ -1027,7 +1028,7 @@ def cmd_rescue(cfg, _args) -> int:
         try:
             outputs = read_outputs()
             dummy_name = _dummy_name(cfg, state, outputs)
-            targets = _rescue_targets(outputs, dummy_name)
+            targets = _rescue_targets(outputs, dummy_name, float(cfg["rescue_max_refresh"]))
             if not targets:
                 log("rescue: no non-dummy output is connected")
                 return 1
@@ -1058,12 +1059,16 @@ def _dummy_name(cfg, state: dict, outputs: dict[str, Output]) -> str | None:
         return state.get("dummy")
 
 
-def _rescue_targets(outputs: dict[str, Output], dummy_name: str | None) -> list[Target]:
+def _rescue_targets(outputs: dict[str, Output], dummy_name: str | None,
+                    max_refresh: float) -> list[Target]:
+    """Every real monitor side by side in its largest mode, no faster than `max_refresh` if set."""
     targets, x = [], 0
     for output in outputs.values():
         if not output.connected or output.name == dummy_name:
             continue
-        mode = max(output.modes, key=lambda m: (m.width * m.height, m.refresh), default=None)
+        allowed = [m for m in output.modes if not max_refresh or m.refresh <= max_refresh + 0.5]
+        mode = max(allowed or output.modes, key=lambda m: (m.width * m.height, m.refresh),
+                   default=None)
         targets.append(Target(name=output.name, enabled=True, mode_id=mode.id if mode else None,
                               pos=(x, 0), scale=1.0, priority=len(targets) + 1))
         x += mode.width if mode else 0
