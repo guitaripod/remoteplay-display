@@ -228,14 +228,13 @@ def apply_targets(targets: list[Target]) -> None:
             args.append(f"output.{target.name}.position.{target.pos[0]},{target.pos[1]}")
         if target.scale is not None:
             args.append(f"output.{target.name}.scale.{target.scale:g}")
-        if target.rotation in ROTATION_NAMES and target.rotation != 1:
+        if target.rotation in ROTATION_NAMES:
             args.append(f"output.{target.name}.rotation.{ROTATION_NAMES[target.rotation]}")
-        if target.priority is not None and target.priority > 0:
-            args.append(f"output.{target.name}.priority.{target.priority}")
         args.append(f"output.{target.name}.enable")
         for setting, wanted in (("hdr", target.hdr), ("wcg", target.wcg)):
             if wanted is not None:
                 args.append(f"output.{target.name}.{setting}.{'enable' if wanted else 'disable'}")
+    args += _priority_args(targets)
     if not args:
         return
     log(f"kscreen-doctor {' '.join(args)}")
@@ -245,6 +244,12 @@ def apply_targets(targets: list[Target]) -> None:
         raise KScreenError(str(exc)) from exc
     if result.returncode != 0:
         raise KScreenError((result.stderr or result.stdout).strip())
+
+
+def _priority_args(targets: list[Target]) -> list[str]:
+    """Priorities, lowest first and after every `enable`: KWin ignores one on a disabled output."""
+    ranked = [t for t in targets if t.enabled and (t.priority or 0) > 0]
+    return [f"output.{t.name}.priority.{t.priority}" for t in sorted(ranked, key=lambda t: t.priority)]
 
 
 def connector_edid(connector: str) -> bytes:
