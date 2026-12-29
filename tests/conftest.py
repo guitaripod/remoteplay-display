@@ -137,7 +137,8 @@ class Desktop:
         if not self.kwin_up:
             return 1, ""
         if args == ("--json",):
-            return 0, json.dumps({"outputs": [self._describe(n) for n in self.outputs]})
+            return 0, json.dumps({"outputs": [self._describe(n) for n, o in self.outputs.items()
+                                                     if o["connected"]]})
         if self.ignore_applies:
             self.ignore_applies -= 1
             return 0, ""

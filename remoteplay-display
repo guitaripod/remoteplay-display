@@ -324,7 +324,7 @@ def wait_until(predicate, timeout: float) -> dict[str, Output] | None:
             snapshot = read_outputs(retries=1)
         except KScreenError:
             snapshot = None
-        if snapshot and predicate(snapshot):
+        if snapshot is not None and predicate(snapshot):
             return snapshot
         if time.monotonic() >= deadline:
             return None
@@ -687,6 +687,35 @@ def ready_virtual(cfg, outputs: dict[str, Output], size: tuple[int, int, float])
             or wait_until(lambda snap: VIRTUAL_OUTPUT in snap, ATTEMPT_SETTLE_SECONDS) or outputs)
 
 
+def keep_a_screen(cfg) -> bool:
+    """Hold the virtual output while no monitor is connected, and say whether it is held.
+
+    Sunshine looks for a screen before it runs its prep commands and refuses the client without
+    one, so the output has to exist before the session. KWin can bring a monitor back switched
+    off, as it was in a session, so one is lit before the output goes. Removing it is left to the
+    session while there is one.
+    """
+    with StateLock():
+        outputs = read_outputs()
+        monitors = [o for o in outputs.values() if o.connected and o.name != VIRTUAL_OUTPUT]
+        if not monitors and not any(map(is_ignored, connected_connectors())):
+            if VIRTUAL_OUTPUT not in outputs:
+                log(f"no monitor is connected; holding {VIRTUAL_OUTPUT} so a stream can start")
+                ready_virtual(cfg, outputs, virtual_geometry(cfg, None))
+            return True
+        if VIRTUAL_OUTPUT not in outputs or read_state().get("active"):
+            return False
+        if monitors and not any(o.enabled for o in monitors):
+            apply_targets([Target(name=o.name, enabled=True) for o in monitors])
+            if not wait_until(lambda snap: any(o.enabled for o in snap.values()
+                                               if o.name != VIRTUAL_OUTPUT),
+                              float(cfg["settle_timeout"])):
+                return True
+        log(f"a monitor is connected; removing {VIRTUAL_OUTPUT}")
+        stop_virtual_helper()
+        return False
+
+
 def accept_stop_signals() -> None:
     """Undo a signal mask inherited from the launcher, which would make SIGTERM do nothing."""
     signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM, signal.SIGINT})
@@ -1015,13 +1044,14 @@ def _finish_session(cfg, state: dict) -> bool:
     """Release the session and restore the desktop, keeping the snapshot until that worked.
 
     A virtual output is removed after the restore and never switched off: KWin remembers a layout
-    per set of outputs, so the next session's virtual output would start switched off.
+    per set of outputs, so the next session's virtual output would start switched off. Without a
+    monitor to go back to it stays, because Sunshine needs a screen for the next client.
     """
     _release_session(state)
     virtual = state.get("virtual")
     if _restore(state.get("snapshot") or [], "" if virtual else state.get("dummy", ""),
                 float(cfg["settle_timeout"])):
-        if virtual:
+        if virtual and state.get("snapshot"):
             stop_virtual_helper()
         clear_state()
         log("desktop layout restored")
@@ -1032,12 +1062,14 @@ def _finish_session(cfg, state: dict) -> bool:
 
 
 def _restore(snapshot: list[dict], dummy_name: str, settle_timeout: float) -> bool:
+    if not snapshot:
+        return True
     for attempt in range(2):
         try:
             outputs = read_outputs()
             targets = _restore_targets(snapshot, dummy_name, outputs)
             if not targets:
-                return not snapshot
+                return False
             apply_targets(targets)
         except KScreenError as exc:
             log(f"restore failed: {exc}")
@@ -1497,8 +1529,9 @@ class Watcher:
     """Follows PipeWire's sinks and keeps the display layout in step with the session.
 
     `pactl subscribe` reports every sink that comes or goes, so at idle nothing runs between
-    events but one check a minute. During a session the check runs every few seconds, because
-    monitors that lose or regain their link are only visible by looking.
+    events but one check a minute. During a session, or while a virtual output waits for a
+    monitor, the check runs every few seconds, because monitors that lose or regain their link
+    are only visible by looking.
     """
 
     def __init__(self, cfg) -> None:
@@ -1507,6 +1540,7 @@ class Watcher:
         self.streaming: bool | None = None
         self.connected: frozenset[str] | None = None
         self.retry_at = 0.0
+        self.alert_until = 0.0
 
     def run(self) -> None:
         while True:
@@ -1541,7 +1575,12 @@ class Watcher:
                     due = min(due, time.monotonic() + EVENT_DEBOUNCE)
             if time.monotonic() >= due:
                 self.check()
-                due = time.monotonic() + (SESSION_TICK if read_state() else IDLE_TICK)
+                due = time.monotonic() + self.tick()
+
+    def tick(self) -> float:
+        """Seconds to the next check: short in a session, while a virtual output waits for a
+        monitor, and for a minute after a monitor came or went, because they can flap."""
+        return SESSION_TICK if read_state() or time.monotonic() < self.alert_until else IDLE_TICK
 
     def check(self) -> None:
         names = sink_names()
@@ -1592,32 +1631,50 @@ class Watcher:
             deactivate(self.cfg, owner="sunshine", pause=True)
 
     def _follow_monitors(self) -> None:
-        """React to monitors coming and going while the dummy is supposed to be alone."""
+        """React to monitors coming and going, in a session or while something waits for one."""
         connected = connected_connectors()
         changed, self.connected = self.connected not in (None, connected), connected
         state = read_state()
-        if not state.get("active"):
+        if state.get("active") and not state.get("restore_pending"):
+            self.retry_at = 0.0
+            if changed:
+                log("a display was connected or lost during the session; checking the layout")
+                activate(self.cfg, owner=state["owner"], hint=state.get("hint"),
+                         client_hdr=state.get("client_hdr"), reassert=True)
             return
+        virtual = _enabled(self.cfg, "virtual")
+        if not (virtual or state.get("restore_pending")) \
+                or not changed and time.monotonic() < self.retry_at:
+            return
+        self.retry_at = time.monotonic() + (0 if changed else RESTORE_RETRY_SECONDS)
         if state.get("restore_pending"):
-            if changed or time.monotonic() >= self.retry_at:
-                self.retry_at = time.monotonic() + RESTORE_RETRY_SECONDS
-                self._retry_restore(state)
-        elif changed:
-            log("a display was connected or lost during the session; checking the layout")
-            activate(self.cfg, owner=state["owner"], hint=state.get("hint"),
-                     client_hdr=state.get("client_hdr"), reassert=True)
+            self._retry_restore()
+        if virtual:
+            held = False
+            try:
+                held = keep_a_screen(self.cfg)
+            except KScreenError as exc:
+                log(f"cannot keep a screen ready: {exc}")
+            if held or changed:
+                self.alert_until = time.monotonic() + IDLE_TICK
 
-    def _retry_restore(self, state: dict) -> None:
-        try:
-            back = _desktop_is_back(state, read_outputs())
-        except KScreenError as exc:
-            log(f"cannot check the desktop: {exc}")
-            return
-        if back:
-            log("the desktop is back; dropping the saved layout")
-            clear_state()
-        else:
-            deactivate(self.cfg)
+    def _retry_restore(self) -> None:
+        with StateLock():
+            state = read_state()
+            if not state.get("restore_pending"):
+                return
+            try:
+                outputs = read_outputs()
+            except KScreenError as exc:
+                log(f"cannot check the desktop: {exc}")
+                return
+            replaced = any(o.enabled for o in outputs.values() if o.name != state.get("dummy")) \
+                and not any(_snapshot_output(entry, outputs) for entry in state["snapshot"])
+            if replaced or _desktop_is_back(state, outputs):
+                log("the desktop is back; dropping the saved layout")
+                clear_state()
+            else:
+                _finish_session(self.cfg, state)
 
 
 COMMANDS = {

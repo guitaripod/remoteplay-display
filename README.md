@@ -114,7 +114,9 @@ In `sunshine.conf`, set:
 capture = kwin
 ```
 
-The portal asks again for every new display, and this one is new in every session.
+The portal asks again for every new display, and this one is made anew for a session.
+
+Sunshine refuses a client when the computer has no screen at all. While no monitor is connected, the service therefore keeps a virtual output ready. It appears within a minute and goes a few seconds after a monitor is back.
 
 - **No HDR yet.** As of Plasma 6.8, virtual outputs are SDR only. HDR screen capture is planned for Plasma 6.9.
 - **Rates can be slightly off.** KWin calculates the timings itself. The tool asks for the rate that lands closest, so 165 Hz at 4K comes out within a few mHz.
@@ -166,7 +168,7 @@ Sunshine samples the display on its own timer, so a mode that runs at 89.91 Hz d
 
 ## How it works
 
-**Noticing a session.** Steam loads a PipeWire sink called `steam-streaming-playback` for exactly as long as it streams. The service waits for that, and reads the client's screen size from Steam's log. At idle it does one check a minute. Sunshine calls the tool itself.
+**Noticing a session.** Steam loads a PipeWire sink called `steam-streaming-playback` for exactly as long as it streams. The service waits for that, and reads the client's screen size from Steam's log. At idle it does one check a minute, or one every few seconds while a virtual output waits for a monitor. Sunshine calls the tool itself.
 
 **Choosing a mode.** In order: can it feed the client's frame rate, how close is the aspect ratio, does the refresh rate divide evenly by the frame rate, is it at least `min_mode`, does it cover the client's resolution, how close is the pixel count, and last the highest refresh rate. Frame rate comes before resolution because you notice 60 against 90 fps at once, and scaling 1200p down to 800p hardly at all.
 

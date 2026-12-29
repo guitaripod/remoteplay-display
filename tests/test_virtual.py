@@ -127,6 +127,186 @@ def test_disconnect_removes_it_and_resume_creates_it_again(rpd, desktop, cfg):
     assert desktop.outputs[VIRTUAL]["current"] == LANDED
 
 
+def test_without_monitors_a_screen_waits_for_sunshine(rpd, desktop, cfg):
+    watcher = rpd.Watcher(cfg)
+    watcher.check()
+    assert VIRTUAL not in desktop.outputs
+    desktop.unplug("DP-2", *MONITORS)
+    watcher.check()
+    assert desktop.enabled() == {VIRTUAL}
+    assert rpd.read_state() == {}
+    desktop.plug(*MONITORS)
+    watcher.check()
+    assert desktop.enabled() == MONITORS
+    assert VIRTUAL not in desktop.outputs
+
+
+def test_that_screen_outlives_disconnect_and_quit(rpd, desktop, cfg):
+    watcher = rpd.Watcher(cfg)
+    desktop.unplug("DP-2", *MONITORS)
+    watcher.check()
+    rpd.activate(cfg, "sunshine", TV)
+    for desktop.sinks in ([SUNSHINE], [], [SUNSHINE]):
+        watcher.check()
+        assert desktop.enabled() == {VIRTUAL}
+    assert desktop.outputs[VIRTUAL]["current"] == LANDED
+    assert rpd.deactivate(cfg, owner="sunshine")
+    assert desktop.enabled() == {VIRTUAL}
+    assert rpd.read_state() == {}
+
+
+def test_a_monitor_that_returns_switched_off_is_lit_first(rpd, desktop, cfg):
+    watcher = rpd.Watcher(cfg)
+    desktop.unplug("DP-2", *MONITORS)
+    watcher.check()
+    desktop.plug(*MONITORS, enabled=False)
+    watcher.check()
+    assert desktop.enabled() >= MONITORS
+    assert VIRTUAL not in desktop.outputs
+
+
+def test_a_monitor_kwin_lists_late_is_noticed_on_the_next_tick(rpd, desktop, cfg):
+    watcher = rpd.Watcher(cfg)
+    desktop.unplug("DP-2", *MONITORS)
+    watcher.check()
+    desktop.plug(*MONITORS)
+    desktop.kwin_up = False
+    watcher.check()
+    desktop.kwin_up = True
+    rpd.clock.now += rpd.SESSION_TICK
+    watcher.check()
+    assert VIRTUAL not in desktop.outputs
+
+
+def test_monitors_that_flap_leave_no_long_gap(rpd, desktop, cfg):
+    watcher = rpd.Watcher(cfg)
+    watcher.check()
+    assert watcher.tick() == rpd.IDLE_TICK
+    for _ in range(3):
+        desktop.unplug("DP-2", *MONITORS)
+        watcher.check()
+        assert desktop.enabled() == {VIRTUAL}
+        desktop.plug(*MONITORS)
+        rpd.clock.now += watcher.tick()
+        watcher.check()
+        assert VIRTUAL not in desktop.outputs
+        assert watcher.tick() == rpd.SESSION_TICK
+        rpd.clock.now += rpd.SESSION_TICK
+    rpd.clock.now += rpd.IDLE_TICK
+    assert watcher.tick() == rpd.IDLE_TICK
+
+
+def test_a_long_wait_still_notices_a_monitor_quickly(rpd, desktop, cfg):
+    watcher = rpd.Watcher(cfg)
+    desktop.unplug("DP-2", *MONITORS)
+    for _ in range(40):
+        watcher.check()
+        assert watcher.tick() == rpd.SESSION_TICK
+        rpd.clock.now += watcher.tick()
+
+
+def test_a_crash_without_monitors_still_leaves_a_screen(rpd, desktop, cfg):
+    before = desktop.enabled()
+    rpd.activate(cfg, "sunshine", TV)
+    del desktop.outputs[VIRTUAL]
+    desktop.unplug("DP-2", *MONITORS)
+    assert not rpd.deactivate(cfg)
+    watcher = rpd.Watcher(cfg)
+    watcher.check()
+    assert desktop.enabled() == {VIRTUAL}
+    assert rpd.activate(cfg, "sunshine", TV)
+    assert not rpd.deactivate(cfg)
+    desktop.plug("DP-2", *MONITORS, enabled=False)
+    watcher.check()
+    assert desktop.enabled() == before
+    assert VIRTUAL not in desktop.outputs
+    assert rpd.read_state() == {}
+
+
+def test_an_ignored_monitor_is_a_screen_too(rpd, desktop, cfg, monkeypatch):
+    monkeypatch.setattr(rpd, "ignored_specs", ["DP-1"])
+    watcher = rpd.Watcher(cfg)
+    desktop.unplug("DP-2", *MONITORS)
+    watcher.check()
+    assert VIRTUAL in desktop.outputs
+    desktop.plug("DP-1")
+    watcher.check()
+    assert desktop.enabled() == {"DP-1"}
+
+
+def test_a_session_that_just_started_is_left_alone(rpd, desktop, cfg):
+    rpd.activate(cfg, "sunshine", TV)
+    assert not rpd.keep_a_screen(cfg)
+    assert desktop.enabled() == {VIRTUAL}
+
+
+def test_the_screen_stays_when_no_monitor_lights(rpd, desktop, cfg):
+    desktop.unplug("DP-2", *MONITORS)
+    assert rpd.keep_a_screen(cfg)
+    desktop.refused.update(mode for output in desktop.outputs.values() for mode in output["modes"])
+    desktop.plug(*MONITORS, enabled=False)
+    assert rpd.keep_a_screen(cfg)
+    assert VIRTUAL in desktop.outputs
+
+
+def test_a_failed_first_look_is_repeated_soon(rpd, desktop, cfg):
+    watcher = rpd.Watcher(cfg)
+    watcher.check()
+    desktop.unplug("DP-2", *MONITORS)
+    desktop.kwin_up = False
+    watcher.check()
+    assert watcher.tick() == rpd.SESSION_TICK
+
+
+def test_a_failed_restore_is_tried_again_at_once(rpd, desktop, cfg):
+    before = desktop.enabled()
+    watcher = rpd.Watcher(cfg)
+    watcher.check()
+    rpd.activate(cfg, "sunshine", TV)
+    watcher.check()
+    desktop.ignore_applies = 2
+    assert not rpd.deactivate(cfg)
+    assert watcher.retry_at == 0
+    watcher.check()
+    assert desktop.enabled() == before
+
+
+def test_another_monitor_after_a_crash_takes_over(rpd, desktop, cfg):
+    desktop.unplug("DP-1")
+    rpd.activate(cfg, "sunshine", TV)
+    desktop.unplug("DP-2", "DP-3", "DP-4")
+    del desktop.outputs["DP-1"]
+    assert not rpd.deactivate(cfg)
+    desktop.add("DP-9", [(1920, 1080, 60.0)], b"")
+    watcher = rpd.Watcher(cfg)
+    watcher.check()
+    assert desktop.enabled() == {"DP-9"}
+    assert rpd.read_state() == {}
+
+
+def test_a_retry_leaves_a_session_that_just_started(rpd, desktop, cfg):
+    rpd.activate(cfg, "sunshine", TV)
+    rpd.Watcher(cfg)._retry_restore()
+    assert desktop.enabled() == {VIRTUAL}
+    assert "restore_pending" not in rpd.read_state()
+
+
+def test_a_dead_helper_is_noticed_at_once(rpd, desktop, cfg):
+    desktop.unplug("DP-2", *MONITORS)
+    desktop.helper_works = False
+    started = rpd.clock.now
+    with pytest.raises(rpd.KScreenError):
+        rpd.keep_a_screen(cfg)
+    assert rpd.clock.now - started < 1
+
+
+def test_a_plug_user_gets_no_virtual_output(rpd, desktop, cfg):
+    cfg["virtual"] = "false"
+    desktop.unplug("DP-2", *MONITORS)
+    rpd.Watcher(cfg).check()
+    assert VIRTUAL not in desktop.outputs
+
+
 def test_a_session_undone_by_hand_does_not_block_the_next_one(rpd, desktop, cfg):
     rpd.activate(cfg, "sunshine", IPAD)
     del desktop.outputs[VIRTUAL]
