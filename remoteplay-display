@@ -1643,8 +1643,8 @@ class Watcher:
                          client_hdr=state.get("client_hdr"), reassert=True)
             return
         virtual = _enabled(self.cfg, "virtual")
-        if not (virtual or state.get("restore_pending")) \
-                or not changed and time.monotonic() < self.retry_at:
+        waiting = virtual or state.get("restore_pending")
+        if not waiting or (not changed and time.monotonic() < self.retry_at):
             return
         self.retry_at = time.monotonic() + (0 if changed else RESTORE_RETRY_SECONDS)
         if state.get("restore_pending"):
@@ -1659,6 +1659,11 @@ class Watcher:
                 self.alert_until = time.monotonic() + IDLE_TICK
 
     def _retry_restore(self) -> None:
+        """Try the saved layout again, or drop it when the desktop no longer needs it.
+
+        A virtual output can go as soon as any monitor is lit, so one that was not saved ends the
+        wait too. A plug cannot: only the saved layout switches it off again.
+        """
         with StateLock():
             state = read_state()
             if not state.get("restore_pending"):
@@ -1668,7 +1673,8 @@ class Watcher:
             except KScreenError as exc:
                 log(f"cannot check the desktop: {exc}")
                 return
-            replaced = any(o.enabled for o in outputs.values() if o.name != state.get("dummy")) \
+            replaced = state.get("virtual") \
+                and any(o.enabled for o in outputs.values() if o.name != state.get("dummy")) \
                 and not any(_snapshot_output(entry, outputs) for entry in state["snapshot"])
             if replaced or _desktop_is_back(state, outputs):
                 log("the desktop is back; dropping the saved layout")

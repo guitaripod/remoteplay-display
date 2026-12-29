@@ -138,7 +138,7 @@ class Desktop:
             return 1, ""
         if args == ("--json",):
             return 0, json.dumps({"outputs": [self._describe(n) for n, o in self.outputs.items()
-                                                     if o["connected"]]})
+                                          if o["connected"]]})
         if self.ignore_applies:
             self.ignore_applies -= 1
             return 0, ""

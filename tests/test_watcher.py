@@ -151,6 +151,20 @@ def test_the_desktop_returns_as_soon_as_a_monitor_does(rpd, desktop, cfg, watche
     assert desktop.layout() == before
 
 
+def test_another_monitor_does_not_strand_the_plug(rpd, desktop, cfg, watcher):
+    before = desktop.layout()
+    rpd.activate(cfg, "sunshine", IPAD)
+    watcher.check()
+    desktop.unplug("DP-1", "DP-3", "DP-4")
+    assert not rpd.deactivate(cfg)
+    desktop.add("DP-9", [(1920, 1080, 60.0)], b"")
+    watcher.check()
+    assert rpd.read_state()["restore_pending"]
+    desktop.plug("DP-1", "DP-3", "DP-4", enabled=False)
+    watcher.check()
+    assert {n: o for n, o in desktop.layout().items() if n != "DP-9"} == before
+
+
 def test_a_pending_restore_ends_when_the_desktop_is_fixed_by_hand(rpd, desktop, cfg, watcher):
     rpd.activate(cfg, "manual", IPAD)
     desktop.ignore_applies = 2
